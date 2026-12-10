@@ -51,6 +51,12 @@ typedef enum {
     SWIPE_STRIP,
     /** The workspaces. */
     SWIPE_WORKSPACES,
+    /** The overview: Its fingers are taken, it may not open sideways. */
+    SWIPE_OVERVIEW_PENDING,
+    /** The overview. */
+    SWIPE_OVERVIEW,
+    /** Nothing, until the fingers leave. */
+    SWIPE_NOTHING,
 } swipe_target_t;
 
 /** State of a swipe. */
@@ -63,6 +69,8 @@ struct _wlmaker_swipe_t {
     wlmaker_scroll_t          *scroll_ptr;
     /** The workspaces that come and go. */
     wlmaker_dynamic_workspaces_t *dynamic_ptr;
+    /** The overview. */
+    wlmaker_overview_t        *overview_ptr;
 
     /** The output it began on. Only valid while it is in the layout. */
     struct wlr_output         *wlr_output_ptr;
@@ -83,6 +91,7 @@ struct _wlmaker_swipe_t {
 static bool _has_output(const wlmaker_swipe_t *swipe_ptr);
 static double _factor(const wlmaker_swipe_t *swipe_ptr);
 static double _workspaces_per_pixel(const wlmaker_swipe_t *swipe_ptr);
+static double _overview_per_pixel(const wlmaker_swipe_t *swipe_ptr);
 static bool _begin(wlmaker_swipe_t *swipe_ptr, const wlmim_swipe_t *event_ptr);
 static void _update(
     wlmaker_swipe_t *swipe_ptr,
@@ -96,7 +105,8 @@ wlmaker_swipe_t *wlmaker_swipe_create(
     wlmaker_server_t *server_ptr,
     const wz_config *cfg_ptr,
     wlmaker_scroll_t *scroll_ptr,
-    wlmaker_dynamic_workspaces_t *dynamic_ptr)
+    wlmaker_dynamic_workspaces_t *dynamic_ptr,
+    wlmaker_overview_t *overview_ptr)
 {
     wlmaker_swipe_t *swipe_ptr = logged_calloc(1, sizeof(*swipe_ptr));
     if (NULL == swipe_ptr) return NULL;
@@ -104,6 +114,7 @@ wlmaker_swipe_t *wlmaker_swipe_create(
     swipe_ptr->cfg_ptr = cfg_ptr;
     swipe_ptr->scroll_ptr = scroll_ptr;
     swipe_ptr->dynamic_ptr = dynamic_ptr;
+    swipe_ptr->overview_ptr = overview_ptr;
     return swipe_ptr;
 }
 
@@ -126,6 +137,8 @@ bool wlmaker_swipe_handle(
     } else {
         _end(swipe_ptr, event_ptr);
     }
+    // The windows are not drawn: Nothing else has the overview follow.
+    wlmaker_overview_mark(swipe_ptr->overview_ptr);
     return true;
 }
 
@@ -163,6 +176,14 @@ double _workspaces_per_pixel(const wlmaker_swipe_t *swipe_ptr)
 }
 
 /* ------------------------------------------------------------------------- */
+/** Returns how much further the overview opens, per pixel of the swipe. */
+double _overview_per_pixel(const wlmaker_swipe_t *swipe_ptr)
+{
+    const wz_scroll_live *live_ptr = &swipe_ptr->cfg_ptr->live;
+    return live_ptr->sensitivity / BS_MAX(1, live_ptr->distance);
+}
+
+/* ------------------------------------------------------------------------- */
 /** A swipe begins. Returns whether it is one for the scrolling mode. */
 bool _begin(wlmaker_swipe_t *swipe_ptr, const wlmim_swipe_t *event_ptr)
 {
@@ -172,9 +193,12 @@ bool _begin(wlmaker_swipe_t *swipe_ptr, const wlmim_swipe_t *event_ptr)
         const wlmim_swipe_t end = { .cancelled = true };
         _end(swipe_ptr, &end);
     }
+    bool overview = 0 != event_ptr->fingers && live_ptr->overview &&
+        live_ptr->overview_fingers != live_ptr->fingers &&
+        (uint32_t)live_ptr->overview_fingers == event_ptr->fingers;
     if (!wlmaker_scroll_active(swipe_ptr->scroll_ptr) ||
         !live_ptr->gestures ||
-        (0 != event_ptr->fingers &&
+        (0 != event_ptr->fingers && !overview &&
          (uint32_t)live_ptr->fingers != event_ptr->fingers) ||
         wlmtk_desktop_locked(swipe_ptr->server_ptr->desktop_ptr)) {
         return false;
@@ -183,7 +207,7 @@ bool _begin(wlmaker_swipe_t *swipe_ptr, const wlmim_swipe_t *event_ptr)
         swipe_ptr->server_ptr);
     if (NULL == swipe_ptr->wlr_output_ptr) return false;
     swipe_ptr->fingers = event_ptr->fingers;
-    swipe_ptr->target = SWIPE_UNDECIDED;
+    swipe_ptr->target = overview ? SWIPE_OVERVIEW_PENDING : SWIPE_UNDECIDED;
     swipe_ptr->x = 0;
     swipe_ptr->y = 0;
     swipe_ptr->speed = 0;
@@ -197,10 +221,15 @@ void _update(wlmaker_swipe_t *swipe_ptr, const wlmim_swipe_t *event_ptr)
 {
     swipe_ptr->x += event_ptr->dx;
     swipe_ptr->y += event_ptr->dy;
-    if (SWIPE_UNDECIDED == swipe_ptr->target) {
+    if (SWIPE_UNDECIDED == swipe_ptr->target ||
+        SWIPE_OVERVIEW_PENDING == swipe_ptr->target) {
         if (THRESHOLD_PX > hypot(swipe_ptr->x, swipe_ptr->y)) return;
-        swipe_ptr->target = fabs(swipe_ptr->x) > fabs(swipe_ptr->y) ?
-            SWIPE_STRIP : SWIPE_WORKSPACES;
+        bool sideways = fabs(swipe_ptr->x) > fabs(swipe_ptr->y);
+        if (SWIPE_OVERVIEW_PENDING == swipe_ptr->target) {
+            swipe_ptr->target = sideways ? SWIPE_NOTHING : SWIPE_OVERVIEW;
+        } else {
+            swipe_ptr->target = sideways ? SWIPE_STRIP : SWIPE_WORKSPACES;
+        }
         swipe_ptr->x = 0;
         swipe_ptr->y = 0;
         swipe_ptr->time_msec = event_ptr->time_msec;
@@ -214,12 +243,20 @@ void _update(wlmaker_swipe_t *swipe_ptr, const wlmim_swipe_t *event_ptr)
     swipe_ptr->speed += delta * 1e3 / SPEED_MSEC;
     swipe_ptr->time_msec = event_ptr->time_msec;
 
-    if (SWIPE_STRIP == swipe_ptr->target) {
+    if (SWIPE_OVERVIEW == swipe_ptr->target) {
+        // Up opens, whichever way the content scrolls.
+        wlmaker_overview_drag(
+            swipe_ptr->overview_ptr, -delta * _overview_per_pixel(swipe_ptr));
+    } else if (SWIPE_STRIP == swipe_ptr->target) {
         wlmaker_scroll_swipe(
             swipe_ptr->scroll_ptr,
+            wlmtk_desktop_get_shown_workspace(
+                swipe_ptr->server_ptr->desktop_ptr,
+                swipe_ptr->wlr_output_ptr),
             swipe_ptr->wlr_output_ptr,
             delta * _factor(swipe_ptr));
-    } else if (wlmaker_dynamic_workspaces_active(swipe_ptr->dynamic_ptr)) {
+    } else if (SWIPE_WORKSPACES == swipe_ptr->target &&
+               wlmaker_dynamic_workspaces_active(swipe_ptr->dynamic_ptr)) {
         wlmaker_dynamic_workspaces_drag(
             swipe_ptr->dynamic_ptr,
             swipe_ptr->wlr_output_ptr,
@@ -239,6 +276,12 @@ void _end(wlmaker_swipe_t *swipe_ptr, const wlmim_swipe_t *event_ptr)
         speed = swipe_ptr->speed * exp(
             -(double)(event_ptr->time_msec - swipe_ptr->time_msec) /
             SPEED_MSEC);
+    }
+    if (SWIPE_OVERVIEW == target) {
+        wlmaker_overview_drag_end(
+            swipe_ptr->overview_ptr,
+            -INERTIA * speed * _overview_per_pixel(swipe_ptr));
+        return;
     }
     if (SWIPE_STRIP == target) {
         wlmaker_scroll_swipe_end(

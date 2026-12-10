@@ -68,6 +68,8 @@ struct _wlmaker_scroll_t {
     bool                      transferring;
     /** The focus changes by a command, not by the pointer. */
     bool                      commanding;
+    /** The overview shows the windows: They are not clipped. */
+    bool                      overview;
 
     /** All windows: @ref scroll_window_t::dlnode. */
     bs_dllist_t               windows;
@@ -249,6 +251,22 @@ static void _strip_arrange(strip_t *strip_ptr, bool animate);
 static void _strip_settle(strip_t *strip_ptr);
 static void _strip_start(strip_t *strip_ptr, struct wlr_output *wlr_output_ptr);
 static void _strip_stop(strip_t *strip_ptr);
+static double _strip_progress(const strip_t *strip_ptr);
+static void _strip_show(
+    strip_t *strip_ptr,
+    const struct wlr_box *area_ptr,
+    double done,
+    bool settled);
+static bool _send_column(
+    strip_t *from_ptr,
+    int col,
+    strip_t *to_ptr,
+    int at,
+    bool activate);
+static bool _strip_set_area(
+    strip_t *strip_ptr,
+    const wz_scroll_params *p_ptr,
+    int area_width);
 static void _strip_activate(strip_t *strip_ptr);
 static strip_t *_strip_of_active_window(wlmaker_scroll_t *scroll_ptr);
 
@@ -456,6 +474,140 @@ static void _drop(
     wz_scroll_move_to(s_ptr, id, col);
 }
 
+/** Returns where a column goes that is dropped at the position. */
+static int _drop_column_at(
+    const wz_scroll *s_ptr,
+    const wz_view_ctx *ctx_ptr,
+    double view,
+    long id,
+    double x,
+    double y)
+{
+    int col, row;
+    bool inside = wz_view_drop(
+        s_ptr, ctx_ptr, view, (int)x, (int)y, id, &col, &row);
+    return inside ? col + 1 : col;
+}
+
+/** Moves the column of the window within the strip, before that at `at`. */
+static void _move_column_before(wz_scroll *s_ptr, long id, int at)
+{
+    int from = wz_scroll_find(s_ptr, id, NULL);
+    wz_scroll_activate(s_ptr, id);
+    wz_scroll_move_column(s_ptr, from < at ? at - 1 : at);
+}
+
+/** What the strip activates is next in line for the workspace's focus. */
+static void _raise_next(strip_t *strip_ptr)
+{
+    scroll_window_t *next_ptr =
+        (scroll_window_t*)(intptr_t)wz_scroll_active_id(&strip_ptr->s);
+    if (NULL == next_ptr) return;
+    wlmtk_workspace_raise_window(
+        strip_ptr->workspace_ptr, next_ptr->window_ptr);
+}
+
+/**
+ * Returns the place the window takes if dropped at the position, or an empty
+ * rectangle if out of memory.
+ *
+ * @param w
+ * @param strip_ptr
+ * @param ctx_ptr
+ * @param x                   Layout coordinates.
+ * @param y
+ * @param column              Whether its whole column is dropped.
+ */
+static wz_rect _preview_drop(
+    const scroll_window_t *w,
+    const strip_t *strip_ptr,
+    const wz_view_ctx *ctx_ptr,
+    double x,
+    double y,
+    bool column)
+{
+    wz_rect rect = {};
+    long id = (long)(intptr_t)w;
+    wz_scroll to, from;
+    wz_scroll_init(&to);
+    wz_scroll_init(&from);
+    if (!wz_scroll_copy(&to, &strip_ptr->s)) return rect;
+    int at = _drop_column_at(&to, ctx_ptr, strip_ptr->view, id, x, y);
+    bool dropped = true;
+    if (!column) {
+        _drop(&to, ctx_ptr, strip_ptr->view, id, w->rect.w, x, y);
+    } else if (w->strip_ptr == strip_ptr) {
+        _move_column_before(&to, id, at);
+    } else {
+        dropped = wz_scroll_copy(&from, &w->strip_ptr->s) &&
+            wz_scroll_send_column(
+                &to, at, &from, wz_scroll_find(&from, id, NULL));
+    }
+    int n = wz_scroll_count(&to);
+    wz_view_item *items_ptr = dropped ?
+        logged_calloc(n, sizeof(*items_ptr)) : NULL;
+    if (NULL != items_ptr) {
+        n = wz_view_place(&to, ctx_ptr, strip_ptr->view, items_ptr, n);
+        for (int i = 0; i < n; ++i) {
+            if (items_ptr[i].id == id) rect = items_ptr[i].r;
+        }
+        free(items_ptr);
+    }
+    wz_scroll_free(&from);
+    wz_scroll_free(&to);
+    return rect;
+}
+
+/** Moves the window (or its column) to the strip, see @ref _preview_drop. */
+static void _drop_into(
+    scroll_window_t *w,
+    strip_t *to_ptr,
+    struct wlr_output *wlr_output_ptr,
+    double x,
+    double y,
+    bool column)
+{
+    wlmaker_scroll_t *scroll_ptr = w->scroll_ptr;
+    strip_t *from_ptr = w->strip_ptr;
+    long id = (long)(intptr_t)w;
+    wz_view_ctx ctx = _strip_ctx(to_ptr, wlr_output_ptr);
+    if (0 == to_ptr->area_width) {
+        _strip_set_area(to_ptr, ctx.p, ctx.area.w);
+    }
+    wlmtk_window_t *moved[WZ_SCROLL_MAX_ROWS] = { w->window_ptr };
+    int n = 1;
+    if (column) {
+        int from = wz_scroll_find(&from_ptr->s, id, NULL);
+        int at = _drop_column_at(&to_ptr->s, &ctx, to_ptr->view, id, x, y);
+        n = from_ptr->s.col[from].n;
+        for (int r = 0; r < n; ++r) {
+            moved[r] = ((scroll_window_t*)(intptr_t)
+                        from_ptr->s.col[from].id[r])->window_ptr;
+        }
+        if (from_ptr == to_ptr) {
+            _move_column_before(&to_ptr->s, id, at);
+        } else if (!_send_column(from_ptr, from, to_ptr, at, true)) {
+            return;
+        }
+        from_ptr->keep_view = false;
+    } else {
+        int width = w->rect.w;
+        if (from_ptr != to_ptr) _window_take_out(w, false);
+        _drop(&to_ptr->s, &ctx, to_ptr->view, id, width, x, y);
+        w->strip_ptr = to_ptr;
+    }
+    if (from_ptr->workspace_ptr != to_ptr->workspace_ptr) {
+        _raise_next(from_ptr);
+        scroll_ptr->transferring = true;
+        for (int r = 0; r < n; ++r) {
+            wlmtk_workspace_transfer_window(moved[r], to_ptr->workspace_ptr);
+        }
+        scroll_ptr->transferring = false;
+    }
+    to_ptr->keep_view = false;
+    wlmaker_scroll_mark(scroll_ptr);
+}
+
 /* ------------------------------------------------------------------------- */
 struct wlr_output *wlmaker_scroll_drag_motion(
     wlmaker_scroll_t *scroll_ptr,
@@ -495,23 +647,7 @@ struct wlr_output *wlmaker_scroll_drag_motion(
     }
     strip_ptr->edge_speed = speed;
 
-    wz_scroll preview;
-    wz_scroll_init(&preview);
-    wz_rect rect = {};
-    if (wz_scroll_copy(&preview, &strip_ptr->s)) {
-        _drop(&preview, &ctx, strip_ptr->view, (long)(intptr_t)w,
-              w->rect.w, x, y);
-        int n = wz_scroll_count(&preview);
-        wz_view_item *items_ptr = logged_calloc(n, sizeof(*items_ptr));
-        if (NULL != items_ptr) {
-            n = wz_view_place(&preview, &ctx, strip_ptr->view, items_ptr, n);
-            for (int i = 0; i < n; ++i) {
-                if (items_ptr[i].id == (long)(intptr_t)w) rect = items_ptr[i].r;
-            }
-            free(items_ptr);
-        }
-    }
-    wz_scroll_free(&preview);
+    wz_rect rect = _preview_drop(w, strip_ptr, &ctx, x, y, false);
     struct wlr_box box = { rect.x, rect.y, rect.w, rect.h };
     struct wlr_box area = { ctx.area.x, ctx.area.y, ctx.area.w, ctx.area.h };
     if (!wlr_box_intersection(&box, &box, &area)) return NULL;
@@ -542,36 +678,22 @@ void wlmaker_scroll_drag_end(
     struct wlr_output *o = NULL != to_ptr ? _strip_output(to_ptr) : NULL;
     if (cancelled || NULL == o) return;
 
-    int width = w->rect.w;
-    strip_t *from_ptr = w->strip_ptr;
-    if (from_ptr != to_ptr) {
-        _window_take_out(w, false);
-        if (from_ptr->workspace_ptr != to_ptr->workspace_ptr) {
-            scroll_ptr->transferring = true;
-            wlmtk_workspace_transfer_window(
-                w->window_ptr, to_ptr->workspace_ptr);
-            scroll_ptr->transferring = false;
-        }
-        w->strip_ptr = to_ptr;
-    }
-    wz_view_ctx ctx = _strip_ctx(to_ptr, o);
-    _drop(&to_ptr->s, &ctx, to_ptr->view, (long)(intptr_t)w, width, x, y);
-    to_ptr->keep_view = false;
+    _drop_into(w, to_ptr, o, x, y, false);
     _strip_activate(to_ptr);
 }
 
 /* ------------------------------------------------------------------------- */
 void wlmaker_scroll_swipe(
     wlmaker_scroll_t *scroll_ptr,
+    wlmtk_workspace_t *workspace_ptr,
     struct wlr_output *wlr_output_ptr,
     double by)
 {
     strip_t *strip_ptr = scroll_ptr->swipe_strip_ptr;
     if (NULL == strip_ptr) {
-        wlmtk_workspace_t *ws_ptr = wlmtk_desktop_get_shown_workspace(
-            scroll_ptr->server_ptr->desktop_ptr, wlr_output_ptr);
-        if (!scroll_ptr->active || NULL == ws_ptr) return;
-        strip_ptr = _strip(scroll_ptr, ws_ptr, wlr_output_ptr, false);
+        if (!scroll_ptr->active || NULL == workspace_ptr) return;
+        strip_ptr = _strip(
+            scroll_ptr, workspace_ptr, wlr_output_ptr, false);
         if (NULL == strip_ptr || 0 == strip_ptr->s.ncol) return;
         scroll_ptr->swipe_strip_ptr = strip_ptr;
         // Takes over where an animation has the windows.
@@ -620,6 +742,81 @@ void wlmaker_scroll_swipe_end(wlmaker_scroll_t *scroll_ptr, double speed)
     strip_ptr->keep_view = true;
     strip_ptr->release_speed = fabs(speed);
     wlmaker_scroll_mark(scroll_ptr);
+}
+
+/* ------------------------------------------------------------------------- */
+void wlmaker_scroll_set_overview(wlmaker_scroll_t *scroll_ptr, bool overview)
+{
+    scroll_ptr->overview = overview;
+    for (bs_dllist_node_t *n = scroll_ptr->strips.head_ptr;
+         NULL != n;
+         n = n->next_ptr) {
+        strip_t *strip_ptr = BS_CONTAINER_OF(n, strip_t, dlnode);
+        struct wlr_output *o = _strip_output(strip_ptr);
+        if (NULL == o) continue;
+        struct wlr_box area = wlmtk_desktop_get_usable_area(
+            scroll_ptr->server_ptr->desktop_ptr, o);
+        double done = _strip_progress(strip_ptr);
+        _strip_show(strip_ptr, &area, done, 1.0 <= done);
+    }
+    wlmaker_scroll_mark(scroll_ptr);
+}
+
+/* ------------------------------------------------------------------------- */
+bool wlmaker_scroll_get_place(
+    wlmaker_scroll_t *scroll_ptr,
+    wlmtk_window_t *window_ptr,
+    struct wlr_box *box_ptr,
+    bool *covered_ptr,
+    struct wlr_output **wlr_output_ptr_ptr)
+{
+    const scroll_window_t *w = _window(scroll_ptr, window_ptr, false);
+    if (NULL == w || NULL == w->strip_ptr || !w->placed) return false;
+    *box_ptr = (struct wlr_box){ w->x, w->y, w->rect.w, w->rect.h };
+    *covered_ptr = w->covered;
+    *wlr_output_ptr_ptr = _strip_output(w->strip_ptr);
+    return true;
+}
+
+/* ------------------------------------------------------------------------- */
+bool wlmaker_scroll_preview_drop(
+    wlmaker_scroll_t *scroll_ptr,
+    wlmtk_window_t *window_ptr,
+    wlmtk_workspace_t *workspace_ptr,
+    struct wlr_output *wlr_output_ptr,
+    double x,
+    double y,
+    bool column,
+    struct wlr_box *box_ptr)
+{
+    const scroll_window_t *w = _window(scroll_ptr, window_ptr, false);
+    if (NULL == w || NULL == w->strip_ptr) return false;
+    const strip_t *strip_ptr = _strip(
+        scroll_ptr, workspace_ptr, wlr_output_ptr, true);
+    if (NULL == strip_ptr) return false;
+    wz_view_ctx ctx = _strip_ctx(strip_ptr, wlr_output_ptr);
+    wz_rect r = _preview_drop(w, strip_ptr, &ctx, x, y, column);
+    *box_ptr = (struct wlr_box){ r.x, r.y, r.w, r.h };
+    return 0 < r.w;
+}
+
+/* ------------------------------------------------------------------------- */
+bool wlmaker_scroll_drop(
+    wlmaker_scroll_t *scroll_ptr,
+    wlmtk_window_t *window_ptr,
+    wlmtk_workspace_t *workspace_ptr,
+    struct wlr_output *wlr_output_ptr,
+    double x,
+    double y,
+    bool column)
+{
+    scroll_window_t *w = _window(scroll_ptr, window_ptr, false);
+    if (NULL == w || NULL == w->strip_ptr) return false;
+    strip_t *strip_ptr = _strip(
+        scroll_ptr, workspace_ptr, wlr_output_ptr, true);
+    if (NULL == strip_ptr) return false;
+    _drop_into(w, strip_ptr, wlr_output_ptr, x, y, column);
+    return true;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1057,6 +1254,10 @@ void _window_show(
     w->x = x;
     w->y = y;
 
+    if (w->scroll_ptr->overview) {
+        wlmtk_element_set_clip(element_ptr, w->covered ? &nothing : NULL);
+        return;
+    }
     if (wlmtk_window_is_fullscreen(window_ptr)) {
         bool active = wz_scroll_active_id(&w->strip_ptr->s) ==
             (long)(intptr_t)w;
@@ -1271,7 +1472,7 @@ static int _scaled_width(
 
 /* ------------------------------------------------------------------------- */
 /** Adapts the column widths to the area and the gaps. @return If changed. */
-static bool _strip_set_area(
+bool _strip_set_area(
     strip_t *strip_ptr,
     const wz_scroll_params *p_ptr,
     int area_width)
@@ -1349,6 +1550,17 @@ void _strip_stop(strip_t *strip_ptr)
 }
 
 /* ------------------------------------------------------------------------- */
+/** Returns how far the animation is, from 0 to 1. */
+double _strip_progress(const strip_t *strip_ptr)
+{
+    if (NULL == strip_ptr->clock_output_ptr ||
+        strip_ptr == strip_ptr->scroll_ptr->swipe_strip_ptr ||
+        0 != strip_ptr->edge_speed) return 1.0;
+    double elapsed = bs_mono_nsec() / 1e6 - strip_ptr->start_msec;
+    return BS_MIN(1.0, elapsed / BS_MAX(1.0, strip_ptr->duration_msec));
+}
+
+/* ------------------------------------------------------------------------- */
 /**
  * Shows the windows of the strip.
  *
@@ -1357,7 +1569,7 @@ void _strip_stop(strip_t *strip_ptr)
  * @param done                Progress of the animation, from 0 to 1.
  * @param settled             Whether they stay where they are then.
  */
-static void _strip_show(
+void _strip_show(
     strip_t *strip_ptr,
     const struct wlr_box *area_ptr,
     double done,
@@ -1594,7 +1806,7 @@ strip_t *_strip_of_active_window(wlmaker_scroll_t *scroll_ptr)
  *
  * @return false if out of memory.
  */
-static bool _send_column(
+bool _send_column(
     strip_t *from_ptr,
     int col,
     strip_t *to_ptr,
@@ -1735,13 +1947,7 @@ bool wlmaker_scroll_send(
     to_ptr->keep_view = false;
 
     if (from_ptr->workspace_ptr != workspace_ptr) {
-        // What the strip left behind activates is next in line for the focus.
-        scroll_window_t *next_ptr =
-            (scroll_window_t*)(intptr_t)wz_scroll_active_id(s);
-        if (NULL != next_ptr) {
-            wlmtk_workspace_raise_window(
-                from_ptr->workspace_ptr, next_ptr->window_ptr);
-        }
+        _raise_next(from_ptr);
         scroll_ptr->transferring = true;
         for (int i = 1; i <= c.n; ++i) {
             // The active one comes last, and so to the top.
@@ -1971,6 +2177,7 @@ void _relayout(void *ud_ptr)
     wlmtk_desktop_for_each_workspace(
         desktop_ptr, _raise_floating, scroll_ptr);
     scroll_ptr->entering = false;
+    scroll_ptr->owner.arranged(scroll_ptr->owner.ud_ptr);
 }
 
 /* == Handlers ============================================================= */
@@ -2106,14 +2313,14 @@ void _handle_frame(struct wl_listener *listener_ptr, __UNUSED__ void *data_ptr)
         return;
     }
 
-    double elapsed = now - strip_ptr->start_msec;
-    if (elapsed >= strip_ptr->duration_msec) {
+    double done = _strip_progress(strip_ptr);
+    if (1.0 <= done) {
         _strip_settle(strip_ptr);
         return;
     }
     struct wlr_box area = wlmtk_desktop_get_usable_area(
         scroll_ptr->server_ptr->desktop_ptr, o);
-    _strip_show(strip_ptr, &area, elapsed / strip_ptr->duration_msec, false);
+    _strip_show(strip_ptr, &area, done, false);
     wlr_output_schedule_frame(o);
 }
 

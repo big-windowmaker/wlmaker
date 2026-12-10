@@ -69,6 +69,7 @@ void wlmaker_zones_command(__UNUSED__ wlmaker_zones_t *zones_ptr,
 #include "input/manager.h"
 #include "scroll.h"
 #include "server.h"
+#include "overview.h"
 #include "swipe.h"
 #include "toolkit/toolkit.h"
 
@@ -277,6 +278,8 @@ struct _wlmaker_zones_t {
     wlmaker_scroll_t          *scroll_ptr;
     /** The workspaces that come and go, in the scrolling. */
     wlmaker_dynamic_workspaces_t *dynamic_ptr;
+    /** The overview of the scrolling. */
+    wlmaker_overview_t        *overview_ptr;
     /** Swipes on a touchpad, in the scrolling. */
     wlmaker_swipe_t           *swipe_ptr;
     /** The scrolling was entered, and did not find its strips yet. */
@@ -2169,6 +2172,13 @@ static void _scroll_prepare(void *ud_ptr)
     }
 }
 
+/** Implements @ref wlmaker_scroll_owner_t::arranged. */
+static void _scroll_arranged(void *ud_ptr)
+{
+    wlmaker_zones_t *zones_ptr = ud_ptr;
+    wlmaker_overview_mark(zones_ptr->overview_ptr);
+}
+
 /** Implements the `keep` argument of @ref wlmaker_scroll_leave. */
 static bool _keep_for_tiling(void *ud_ptr, struct wlr_output *wlr_output_ptr)
 {
@@ -2218,6 +2228,7 @@ int _wlmaker_zones_tile_run(void *data_ptr)
     }
     // To the tiling, the windows stay for it. To Zones or off, they go back
     // to how they were there.
+    wlmaker_overview_close(zones_ptr->overview_ptr);
     wlmaker_scroll_leave(zones_ptr->scroll_ptr, _keep_for_tiling);
     wlmaker_dynamic_workspaces_leave(zones_ptr->dynamic_ptr);
     ws_ptr = wlmtk_desktop_get_current_workspace(
@@ -2535,6 +2546,7 @@ static void _wlmaker_zones_handle_output_layout_change(
         listener_ptr, wlmaker_zones_t, output_layout_change_listener);
     _picker_close(zones_ptr);
     _wlmaker_zones_overlay_hide(zones_ptr);
+    wlmaker_overview_close(zones_ptr->overview_ptr);
     wlmaker_dynamic_workspaces_outputs_changed(zones_ptr->dynamic_ptr);
     wlmaker_scroll_outputs_changed(zones_ptr->scroll_ptr);
     _wlmaker_zones_tile_mark(zones_ptr);
@@ -3225,8 +3237,9 @@ static void _json_workspace(bs_dllist_node_t *dlnode_ptr, void *ud_ptr)
 static void _status_json(wlmaker_zones_t *zones_ptr, char *out_ptr, size_t len)
 {
     _json_t j = { .zones_ptr = zones_ptr, .out_ptr = out_ptr, .out_len = len };
-    _out(out_ptr, len, "{\"mode\":\"%s\",\"config_error\":",
-         wz_mode_name(wz_config_mode(&zones_ptr->cfg)));
+    _out(out_ptr, len, "{\"mode\":\"%s\",\"overview\":%s,\"config_error\":",
+         wz_mode_name(wz_config_mode(&zones_ptr->cfg)),
+         wlmaker_overview_is_open(zones_ptr->overview_ptr) ? "true" : "false");
     if (NULL == zones_ptr->cfg_problem_ptr) {
         _out(out_ptr, len, "null");
     } else {
@@ -3578,6 +3591,15 @@ void wlmaker_zones_command(wlmaker_zones_t *zones_ptr,
             _out(out_ptr, out_len, "error=sem monitor nessa direção ou comando desconhecido: "
                  "%s\n", NULL != arg_ptr ? arg_ptr : "");
         }
+    } else if (0 == strcmp(buf, "overview")) {
+        bool open = wlmaker_overview_is_open(zones_ptr->overview_ptr);
+        if (!zones_ptr->cfg.scroll) {
+            _out(out_ptr, out_len, "error=a Rolagem está desligada (wmake-zones mode scroll)\n");
+        } else if (wlmaker_overview_set(zones_ptr->overview_ptr, _onoff(arg_ptr, open)) !=
+                   _onoff(arg_ptr, open)) {
+            _out(out_ptr, out_len, "error=a visão geral está desativada ([ScrollOverview] "
+                 "Enabled) ou a tela está bloqueada\n");
+        }
     } else if (0 == strcmp(buf, "picker")) {
         _picker_open(zones_ptr);
     } else if (0 == strcmp(buf, "undo") || 0 == strcmp(buf, "redo")) {
@@ -3846,7 +3868,8 @@ wlmaker_zones_t *wlmaker_zones_create(wlmaker_server_t *server_ptr)
         .prepare = _scroll_prepare,
         .accepts = _scroll_accepts,
         .entered = _scroll_entered,
-        .left = _scroll_left
+        .left = _scroll_left,
+        .arranged = _scroll_arranged
     };
     zones_ptr->scroll_ptr = wlmaker_scroll_create(
         server_ptr, &zones_ptr->cfg, &scroll_owner);
@@ -3855,9 +3878,14 @@ wlmaker_zones_t *wlmaker_zones_create(wlmaker_server_t *server_ptr)
             server_ptr, &zones_ptr->cfg, zones_ptr->scroll_ptr);
     }
     if (NULL != zones_ptr->dynamic_ptr) {
-        zones_ptr->swipe_ptr = wlmaker_swipe_create(
-            server_ptr, &zones_ptr->cfg,
+        zones_ptr->overview_ptr = wlmaker_overview_create(
+            server_ptr, &zones_ptr->cfg, &zones_ptr->theme,
             zones_ptr->scroll_ptr, zones_ptr->dynamic_ptr);
+    }
+    if (NULL != zones_ptr->overview_ptr) {
+        zones_ptr->swipe_ptr = wlmaker_swipe_create(
+            server_ptr, &zones_ptr->cfg, zones_ptr->scroll_ptr,
+            zones_ptr->dynamic_ptr, zones_ptr->overview_ptr);
     }
     if (NULL == zones_ptr->swipe_ptr) {
         wlmaker_zones_destroy(zones_ptr);
@@ -3929,6 +3957,7 @@ void wlmaker_zones_destroy(wlmaker_zones_t *zones_ptr)
     wlmim_set_swipe_filter(
         zones_ptr->server_ptr->input_manager_ptr, NULL, NULL);
     wlmaker_swipe_destroy(zones_ptr->swipe_ptr);
+    wlmaker_overview_destroy(zones_ptr->overview_ptr);
     wlmaker_dynamic_workspaces_destroy(zones_ptr->dynamic_ptr);
     wlmaker_scroll_destroy(zones_ptr->scroll_ptr);
     _picker_close(zones_ptr);

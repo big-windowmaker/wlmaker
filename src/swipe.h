@@ -27,6 +27,7 @@
 
 #include "dynamic_workspaces.h"
 #include "input/manager.h"
+#include "overview.h"
 #include "scroll.h"
 #include "server.h"
 #include "wz-config.h"
@@ -42,9 +43,10 @@ typedef struct _wlmaker_swipe_t wlmaker_swipe_t;
  * Creates the handling of swipes.
  *
  * @param server_ptr
- * @param cfg_ptr             Configuration. Must outlive it, as the next two.
+ * @param cfg_ptr             Configuration. Must outlive it, as the others.
  * @param scroll_ptr
  * @param dynamic_ptr
+ * @param overview_ptr
  *
  * @return NULL on error.
  */
@@ -52,7 +54,8 @@ wlmaker_swipe_t *wlmaker_swipe_create(
     wlmaker_server_t *server_ptr,
     const wz_config *cfg_ptr,
     wlmaker_scroll_t *scroll_ptr,
-    wlmaker_dynamic_workspaces_t *dynamic_ptr);
+    wlmaker_dynamic_workspaces_t *dynamic_ptr,
+    wlmaker_overview_t *overview_ptr);
 
 /** Destroys the handling of swipes. */
 void wlmaker_swipe_destroy(wlmaker_swipe_t *swipe_ptr);

@@ -53,6 +53,8 @@ typedef struct {
     void (*entered)(void *ud_ptr, wlmtk_window_t *window_ptr);
     /** The window left the strips. `restore`: Put it back as it was. */
     void (*left)(void *ud_ptr, wlmtk_window_t *window_ptr, bool restore);
+    /** Called once the strips were laid out. */
+    void (*arranged)(void *ud_ptr);
 } wlmaker_scroll_owner_t;
 
 /** Outcome of @ref wlmaker_scroll_command. */
@@ -170,15 +172,17 @@ void wlmaker_scroll_drag_end(
     bool cancelled);
 
 /**
- * The strip shown on the output follows a swipe.
+ * The strip follows a swipe.
  *
  * @param scroll_ptr
+ * @param workspace_ptr
  * @param wlr_output_ptr
  * @param by                  How far to scroll, in pixels. Positive: Towards
  *                            the last column.
  */
 void wlmaker_scroll_swipe(
     wlmaker_scroll_t *scroll_ptr,
+    wlmtk_workspace_t *workspace_ptr,
     struct wlr_output *wlr_output_ptr,
     double by);
 
@@ -190,6 +194,67 @@ void wlmaker_scroll_swipe(
  *                            the sign of `by` above. 0 for no inertia.
  */
 void wlmaker_scroll_swipe_end(wlmaker_scroll_t *scroll_ptr, double speed);
+
+/**
+ * While the overview shows the windows, they are not clipped, and their
+ * elements stay where they are. See @ref wlmaker_scroll_get_place.
+ */
+void wlmaker_scroll_set_overview(wlmaker_scroll_t *scroll_ptr, bool overview);
+
+/**
+ * @param scroll_ptr
+ * @param window_ptr
+ * @param box_ptr             Where the strip has it at this time, also during
+ *                            animations, and out of view.
+ * @param covered_ptr         Whether it is behind another tab.
+ * @param wlr_output_ptr_ptr  The output of the strip. NULL if it is gone.
+ *
+ * @return Whether the window is in a strip.
+ */
+bool wlmaker_scroll_get_place(
+    wlmaker_scroll_t *scroll_ptr,
+    wlmtk_window_t *window_ptr,
+    struct wlr_box *box_ptr,
+    bool *covered_ptr,
+    struct wlr_output **wlr_output_ptr_ptr);
+
+/**
+ * @param scroll_ptr
+ * @param window_ptr          A window of any strip.
+ * @param workspace_ptr
+ * @param wlr_output_ptr
+ * @param x                   Layout coordinates.
+ * @param y
+ * @param column              Whether its whole column is dropped.
+ * @param box_ptr             Set to the place @ref wlmaker_scroll_drop gives
+ *                            the window.
+ *
+ * @return false if the window is in no strip, or on error.
+ */
+bool wlmaker_scroll_preview_drop(
+    wlmaker_scroll_t *scroll_ptr,
+    wlmtk_window_t *window_ptr,
+    wlmtk_workspace_t *workspace_ptr,
+    struct wlr_output *wlr_output_ptr,
+    double x,
+    double y,
+    bool column,
+    struct wlr_box *box_ptr);
+
+/**
+ * Moves the window to the position in the strip of a workspace. The focus
+ * stays with the workspace it left.
+ *
+ * @return false if the window is in no strip, or on error.
+ */
+bool wlmaker_scroll_drop(
+    wlmaker_scroll_t *scroll_ptr,
+    wlmtk_window_t *window_ptr,
+    wlmtk_workspace_t *workspace_ptr,
+    struct wlr_output *wlr_output_ptr,
+    double x,
+    double y,
+    bool column);
 
 /** The user resized the window: Its column takes the size. */
 void wlmaker_scroll_resized(

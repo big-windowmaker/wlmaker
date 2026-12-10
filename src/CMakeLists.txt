@@ -119,6 +119,8 @@ target_sources(wlmaker_lib PRIVATE
   locate_pointer.c
   lock_mgr.c
   menu_scroll.c
+  mirror.c
+  overview.c
   root_menu.c
   scroll.c
   server.c

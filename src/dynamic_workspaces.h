@@ -97,6 +97,20 @@ wlmtk_workspace_t *wlmaker_dynamic_workspaces_insert(
     bool below);
 
 /**
+ * Adds an empty workspace to the output.
+ *
+ * @param dw_ptr
+ * @param wlr_output_ptr
+ * @param before_ptr          The workspace it goes before. NULL: At the end.
+ *
+ * @return The workspace, or NULL on error or if not active.
+ */
+wlmtk_workspace_t *wlmaker_dynamic_workspaces_insert_before(
+    wlmaker_dynamic_workspaces_t *dw_ptr,
+    struct wlr_output *wlr_output_ptr,
+    wlmtk_workspace_t *before_ptr);
+
+/**
  * Moves the current workspace among those of its output.
  *
  * @return Whether it moved.
@@ -130,6 +144,19 @@ bool wlmaker_dynamic_workspaces_set_name(
 bool wlmaker_dynamic_workspaces_is_named(
     wlmaker_dynamic_workspaces_t *dw_ptr,
     wlmtk_workspace_t *workspace_ptr);
+
+/**
+ * @return What is shown at the top of the output, in workspaces from its
+ *     first one: Fractions while they move. -1 if they are not dynamic.
+ */
+double wlmaker_dynamic_workspaces_position(
+    wlmaker_dynamic_workspaces_t *dw_ptr,
+    struct wlr_output *wlr_output_ptr);
+
+/** While the overview shows the windows, they are not clipped as they move. */
+void wlmaker_dynamic_workspaces_set_overview(
+    wlmaker_dynamic_workspaces_t *dw_ptr,
+    bool overview);
 
 /**
  * The workspaces of the output follow a gesture.
