@@ -126,7 +126,7 @@ static bool _wlmaker_force_close_button_filter(
     uint32_t modifiers);
 static void _wlmaker_force_close_select(wlmaker_force_close_t *fc_ptr);
 static wlmtk_window_t *_wlmaker_force_close_window_at(
-    wlmaker_server_t *server_ptr,
+    wlmtk_desktop_t *desktop_ptr,
     struct wlr_scene_node *node_ptr);
 static struct wlr_surface *_wlmaker_force_close_surface_of(
     wlmtk_window_t *window_ptr,
@@ -408,7 +408,7 @@ void _wlmaker_force_close_select(wlmaker_force_close_t *fc_ptr)
     struct wlr_scene_node *node_ptr = wlr_scene_node_at(
         &server_ptr->wlr_scene_ptr->tree.node, c_ptr->x, c_ptr->y, &sx, &sy);
     wlmtk_window_t *window_ptr = _wlmaker_force_close_window_at(
-        server_ptr, node_ptr);
+        server_ptr->desktop_ptr, node_ptr);
     struct wlr_surface *surface_ptr = NULL;
     if (NULL != window_ptr) {
         surface_ptr = _wlmaker_force_close_surface_of(window_ptr, node_ptr);
@@ -491,28 +491,53 @@ void _wlmaker_force_close_select(wlmaker_force_close_t *fc_ptr)
     }
 }
 
+/** Argument of @ref _wlmaker_force_close_find_window. */
+typedef struct {
+    /** The node clicked. */
+    struct wlr_scene_node     *node_ptr;
+    /** The window holding it. NULL if none was found yet. */
+    wlmtk_window_t            *window_ptr;
+} _wlmaker_force_close_window_t;
+
 /* ------------------------------------------------------------------------- */
-/** @return The window of the current workspace holding `node_ptr`, or NULL. */
-wlmtk_window_t *_wlmaker_force_close_window_at(
-    wlmaker_server_t *server_ptr,
-    struct wlr_scene_node *node_ptr)
+/** Iterator over the workspaces: A window of a shown one holding the node. */
+static void _wlmaker_force_close_find_window(
+    bs_dllist_node_t *dlnode_ptr,
+    void *ud_ptr)
 {
-    if (NULL == node_ptr || NULL == server_ptr->desktop_ptr) return NULL;
-    wlmtk_workspace_t *ws_ptr = wlmtk_desktop_get_current_workspace(
-        server_ptr->desktop_ptr);
-    if (NULL == ws_ptr) return NULL;
+    _wlmaker_force_close_window_t *find_ptr = ud_ptr;
+    wlmtk_workspace_t *ws_ptr = wlmtk_workspace_from_dlnode(dlnode_ptr);
+    if (NULL != find_ptr->window_ptr || !wlmtk_workspace_shown(ws_ptr)) return;
     bs_dllist_t *windows_ptr = wlmtk_workspace_get_windows_dllist(ws_ptr);
-    for (struct wlr_scene_node *n_ptr = node_ptr; NULL != n_ptr;
-         n_ptr = NULL != n_ptr->parent ? &n_ptr->parent->node : NULL) {
-        for (bs_dllist_node_t *d_ptr = windows_ptr->head_ptr; NULL != d_ptr;
-             d_ptr = d_ptr->next_ptr) {
-            wlmtk_window_t *w_ptr = wlmtk_window_from_dlnode(d_ptr);
-            if (wlmtk_window_element(w_ptr)->wlr_scene_node_ptr == n_ptr) {
-                return w_ptr;
+    for (bs_dllist_node_t *d_ptr = windows_ptr->head_ptr; NULL != d_ptr;
+         d_ptr = d_ptr->next_ptr) {
+        wlmtk_window_t *w_ptr = wlmtk_window_from_dlnode(d_ptr);
+        struct wlr_scene_node *window_node_ptr =
+            wlmtk_window_element(w_ptr)->wlr_scene_node_ptr;
+        for (struct wlr_scene_node *n_ptr = find_ptr->node_ptr; NULL != n_ptr;
+             n_ptr = NULL != n_ptr->parent ? &n_ptr->parent->node : NULL) {
+            if (window_node_ptr == n_ptr) {
+                find_ptr->window_ptr = w_ptr;
+                return;
             }
         }
     }
-    return NULL;
+}
+
+/* ------------------------------------------------------------------------- */
+/**
+ * @return The window holding `node_ptr`, or NULL. Each output may show a
+ * workspace of its own: Not only the current one.
+ */
+wlmtk_window_t *_wlmaker_force_close_window_at(
+    wlmtk_desktop_t *desktop_ptr,
+    struct wlr_scene_node *node_ptr)
+{
+    if (NULL == node_ptr || NULL == desktop_ptr) return NULL;
+    _wlmaker_force_close_window_t find = { .node_ptr = node_ptr };
+    wlmtk_desktop_for_each_workspace(
+        desktop_ptr, _wlmaker_force_close_find_window, &find);
+    return find.window_ptr;
 }
 
 /** Argument for @ref _wlmaker_force_close_find_surface. */
@@ -742,10 +767,12 @@ bool _wlmaker_force_close_protected_name(const char *name_ptr)
 /* == Unit tests =========================================================== */
 
 static void _wlmaker_force_close_test_protected(bs_test_t *test_ptr);
+static void _wlmaker_force_close_test_window_at(bs_test_t *test_ptr);
 
 /** Unit test cases. */
 static const bs_test_case_t _wlmaker_force_close_test_cases[] = {
     { true, "protected", _wlmaker_force_close_test_protected },
+    { true, "window_at", _wlmaker_force_close_test_window_at },
     BS_TEST_CASE_SENTINEL()
 };
 
@@ -776,6 +803,55 @@ void _wlmaker_force_close_test_protected(bs_test_t *test_ptr)
     BS_TEST_VERIFY_TRUE(test_ptr, wlmaker_force_close_protected(getpid(), NULL, NULL));
     BS_TEST_VERIFY_TRUE(test_ptr, wlmaker_force_close_protected(getppid(), NULL, NULL));
     BS_TEST_VERIFY_TRUE(test_ptr, wlmaker_force_close_protected(1, NULL, NULL));
+}
+
+/* ------------------------------------------------------------------------- */
+/** Each output shows a workspace: A window of the other one is found, too. */
+void _wlmaker_force_close_test_window_at(bs_test_t *test_ptr)
+{
+    struct wlr_scene *wlr_scene_ptr = wlr_scene_create();
+    struct wl_display *wl_display_ptr = wl_display_create();
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, wlr_scene_ptr);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, wl_display_ptr);
+    struct wlr_output_layout *layout_ptr = wlr_output_layout_create(
+        wl_display_ptr);
+    static const struct wlmtk_desktop_style style = {};
+    wlmtk_desktop_t *d = wlmtk_desktop_create(
+        wlr_scene_ptr, &style, layout_ptr);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, d);
+
+    struct wlr_output o1 = { .width = 1024, .height = 768, .scale = 1 };
+    wlmtk_test_wlr_output_init(&o1);
+    wlr_output_layout_add_auto(layout_ptr, &o1);
+    struct wlr_output o2 = { .width = 640, .height = 480, .scale = 1 };
+    wlmtk_test_wlr_output_init(&o2);
+    wlr_output_layout_add_auto(layout_ptr, &o2);
+    static const struct wlmtk_tile_style tstyle = {};
+    wlmtk_workspace_t *ws[2];
+    for (int i = 0; i < 2; ++i) {
+        ws[i] = wlmtk_workspace_create(layout_ptr, "w", &tstyle);
+        BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, ws[i]);
+        wlmtk_desktop_add_workspace(d, ws[i]);
+        wlmtk_desktop_set_workspace_output(d, ws[i], 0 == i ? &o1 : &o2);
+    }
+    wlmtk_window_t *w = wlmtk_test_window_create(NULL);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, w);
+    wlmtk_workspace_map_window(ws[1], w);
+    wlmtk_desktop_switch_to_workspace(d, ws[0]);
+    BS_TEST_VERIFY_TRUE(test_ptr, wlmtk_workspace_shown(ws[1]));
+    struct wlr_scene_node *node_ptr = wlmtk_window_element(w)->wlr_scene_node_ptr;
+    BS_TEST_VERIFY_EQ(test_ptr, w, _wlmaker_force_close_window_at(d, node_ptr));
+    BS_TEST_VERIFY_EQ(test_ptr, NULL, _wlmaker_force_close_window_at(
+                          d, &wlr_scene_ptr->tree.node));
+
+    wlmtk_workspace_unmap_window(ws[1], w);
+    wlmtk_window_destroy(w);
+    wlmtk_desktop_destroy(d);
+    wlr_output_layout_remove(layout_ptr, &o2);
+    wlr_output_layout_remove(layout_ptr, &o1);
+    wlr_output_layout_destroy(layout_ptr);
+    wl_display_destroy(wl_display_ptr);
+    wlr_scene_node_destroy(&wlr_scene_ptr->tree.node);
 }
 
 /* == End of force_close.c ================================================= */
