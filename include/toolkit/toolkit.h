@@ -50,6 +50,7 @@
 #include "root.h"
 #include "style.h"
 #include "surface.h"
+#include "tabbar.h"
 #include "test.h"
 #include "tile.h"
 #include "titlebar.h"

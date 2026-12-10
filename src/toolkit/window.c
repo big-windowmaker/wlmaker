@@ -46,6 +46,7 @@
 #include "resizebar.h"
 #include "test.h"  // IWYU pragma: keep
 #include "tile.h"
+#include "tabbar.h"
 #include "titlebar.h"
 
 /* == Declarations ========================================================= */
@@ -94,6 +95,8 @@ struct _wlmtk_window_t {
     wlmtk_titlebar_t          *titlebar_ptr;
     /** The resize-bar, when server-side decorated. */
     wlmtk_resizebar_t         *resizebar_ptr;
+    /** The tabs, above the titlebar. NULL if none. */
+    wlmtk_tabbar_t            *tabbar_ptr;
 
     /** The window's title. */
     char                      *title_ptr;
@@ -260,6 +263,7 @@ wlmtk_window_t *wlmtk_window_create(
     wl_signal_init(&window_ptr->events.state_changed);
     wl_signal_init(&window_ptr->events.position_changed);
     wl_signal_init(&window_ptr->events.tiled_changed);
+    wl_signal_init(&window_ptr->events.title_changed);
     wl_signal_init(&window_ptr->events.request_close);
     wl_signal_init(&window_ptr->events.set_activated);
     wl_signal_init(&window_ptr->events.request_size);
@@ -333,6 +337,7 @@ void wlmtk_window_destroy(wlmtk_window_t *window_ptr)
 {
     wlmtk_util_disconnect_listener(&window_ptr->pointer_enter_listener);
     wlmtk_window_set_server_side_decorated(window_ptr, false);
+    wlmtk_window_set_tabs(window_ptr, NULL);
 
     if (NULL != window_ptr->window_menu_ptr) {
         wlmtk_util_disconnect_listener(
@@ -590,6 +595,7 @@ bool wlmtk_window_set_title(
         wlmtk_titlebar_set_title(window_ptr->titlebar_ptr,
                                  window_ptr->title_ptr);
     }
+    wl_signal_emit(&window_ptr->events.title_changed, window_ptr);
     return true;
 }
 
@@ -660,6 +666,9 @@ void wlmtk_window_set_activated(
 
     if (NULL != window_ptr->titlebar_ptr) {
         wlmtk_titlebar_set_activated(window_ptr->titlebar_ptr, activated);
+    }
+    if (NULL != window_ptr->tabbar_ptr) {
+        wlmtk_tabbar_set_activated(window_ptr->tabbar_ptr, activated);
     }
 
     if (!activated) {
@@ -987,6 +996,37 @@ void wlmtk_window_set_server_side_decorated(
 }
 
 /* ------------------------------------------------------------------------- */
+bool wlmtk_window_set_tabs(
+    wlmtk_window_t *window_ptr,
+    const wlmtk_tabs_t *tabs_ptr)
+{
+    if (NULL != tabs_ptr && NULL != window_ptr->tabbar_ptr) {
+        wlmtk_tabbar_set_tabs(window_ptr->tabbar_ptr, tabs_ptr);
+        return false;
+    }
+
+    if (NULL != window_ptr->tabbar_ptr) {
+        wlmtk_box_remove_element(
+            &window_ptr->box, wlmtk_tabbar_element(window_ptr->tabbar_ptr));
+        wlmtk_tabbar_destroy(window_ptr->tabbar_ptr);
+        window_ptr->tabbar_ptr = NULL;
+    } else if (NULL != tabs_ptr) {
+        window_ptr->tabbar_ptr = wlmtk_tabbar_create(
+            &window_ptr->style_ptr->titlebar);
+        if (NULL == window_ptr->tabbar_ptr) return false;
+        wlmtk_tabbar_set_activated(
+            window_ptr->tabbar_ptr, window_ptr->activated);
+        wlmtk_tabbar_set_tabs(window_ptr->tabbar_ptr, tabs_ptr);
+        wlmtk_box_add_element_front(
+            &window_ptr->box, wlmtk_tabbar_element(window_ptr->tabbar_ptr));
+    } else {
+        return false;
+    }
+    _wlmtk_window_apply_decoration(window_ptr);
+    return !window_ptr->fullscreen;
+}
+
+/* ------------------------------------------------------------------------- */
 void wlmtk_window_set_options(
     wlmtk_window_t *window_ptr,
     uint32_t move_modifier)
@@ -1062,6 +1102,10 @@ bool wlmtk_window_set_style(
     if (NULL != window_ptr->titlebar_ptr) {
         rv &= wlmtk_titlebar_set_style(window_ptr->titlebar_ptr,
                                        &window_ptr->style_ptr->titlebar);
+    }
+    if (NULL != window_ptr->tabbar_ptr) {
+        rv &= wlmtk_tabbar_set_style(window_ptr->tabbar_ptr,
+                                     &window_ptr->style_ptr->titlebar);
     }
 
     if (NULL != window_ptr->window_menu_ptr) {
@@ -1338,6 +1382,12 @@ void _wlmtk_window_apply_decoration(wlmtk_window_t *window_ptr)
         _wlmtk_window_destroy_resizebar(window_ptr);
     }
 
+    if (NULL != window_ptr->tabbar_ptr) {
+        wlmtk_element_set_visible(
+            wlmtk_tabbar_element(window_ptr->tabbar_ptr),
+            !window_ptr->fullscreen);
+    }
+
     wlmtk_bordered_set_style(&window_ptr->bordered, &bstyle);
 
     _wlmtk_window_set_decoration_width(window_ptr);
@@ -1372,6 +1422,12 @@ void _wlmtk_window_create_titlebar(wlmtk_window_t *window_ptr)
     wlmtk_box_add_element_front(
         &window_ptr->box,
         wlmtk_titlebar_element(window_ptr->titlebar_ptr));
+    if (NULL != window_ptr->tabbar_ptr) {
+        // The tabs stay on top.
+        wlmtk_container_raise_element_to_top(
+            &window_ptr->box.element_container,
+            wlmtk_tabbar_element(window_ptr->tabbar_ptr));
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1438,6 +1494,9 @@ void _wlmtk_window_set_decoration_width(wlmtk_window_t *window_ptr)
     }
     if (NULL != window_ptr->resizebar_ptr) {
         wlmtk_resizebar_set_width(window_ptr->resizebar_ptr, box.width);
+    }
+    if (NULL != window_ptr->tabbar_ptr) {
+        wlmtk_tabbar_set_width(window_ptr->tabbar_ptr, box.width);
     }
 }
 
@@ -1555,6 +1614,7 @@ void _wlmtk_window_handle_pointer_enter(
 
 static void test_create_destroy(bs_test_t *test_ptr);
 static void test_decoration(bs_test_t *test_ptr);
+static void test_tabs(bs_test_t *test_ptr);
 static void test_events(bs_test_t *test_ptr);
 static void test_set_activated(bs_test_t *test_ptr);
 static void test_resize(bs_test_t *test_ptr);
@@ -1575,6 +1635,7 @@ static void test_style_decode(bs_test_t *test_ptr);
 static const bs_test_case_t _wlmtk_window_test_cases[] = {
     { 1, "create_destroy", test_create_destroy },
     { 1, "decoration", test_decoration },
+    { 1, "tabs", test_tabs },
     { 1, "events", test_events },
     { 1, "set_activated", test_set_activated },
     { 1, "resize", test_resize },
@@ -1771,6 +1832,41 @@ void test_decoration(bs_test_t *test_ptr)
         test_ptr,
         WLR_EDGE_TOP | WLR_EDGE_LEFT,
         wlmtk_window_get_resize_edges(w));
+
+    wlmtk_window_destroy(w);
+    wlmtk_element_destroy(&fe->element);
+}
+
+/* ------------------------------------------------------------------------- */
+/** Tabs are above the titlebar, also if that one comes later. */
+void test_tabs(bs_test_t *test_ptr)
+{
+    wlmtk_fake_element_t *fe = wlmtk_fake_element_create();
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, fe);
+    wlmtk_fake_element_set_dimensions(fe, 42, 20);
+    wlmtk_window_t *w = wlmtk_test_window_create(&fe->element);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, w);
+
+    // Without other decoration: As high as a titlebar, and the margin.
+    static const char *const titles[] = { "a", "b" };
+    wlmtk_tabs_t tabs = { .titles_ptr = titles, .count = 2 };
+    BS_TEST_VERIFY_TRUE(test_ptr, wlmtk_window_set_tabs(w, &tabs));
+    WLMTK_TEST_VERIFY_WLRBOX_EQ(
+        test_ptr, 0, 0, 42, 31, wlmtk_window_get_bounding_box(w));
+    BS_TEST_VERIFY_FALSE(test_ptr, wlmtk_window_set_tabs(w, &tabs));
+
+    wlmtk_window_set_server_side_decorated(w, true);
+    int tx, ty, x, y;
+    wlmtk_element_get_position(wlmtk_titlebar_element(w->titlebar_ptr), &x, &y);
+    wlmtk_element_get_position(wlmtk_tabbar_element(w->tabbar_ptr), &tx, &ty);
+    BS_TEST_VERIFY_TRUE(test_ptr, ty < y);
+    WLMTK_TEST_VERIFY_WLRBOX_EQ(
+        test_ptr, 0, 0, 46, 46, wlmtk_window_get_bounding_box(w));
+
+    BS_TEST_VERIFY_TRUE(test_ptr, wlmtk_window_set_tabs(w, NULL));
+    BS_TEST_VERIFY_FALSE(test_ptr, wlmtk_window_set_tabs(w, NULL));
+    WLMTK_TEST_VERIFY_WLRBOX_EQ(
+        test_ptr, 0, 0, 46, 35, wlmtk_window_get_bounding_box(w));
 
     wlmtk_window_destroy(w);
     wlmtk_element_destroy(&fe->element);

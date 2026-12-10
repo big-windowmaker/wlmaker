@@ -208,6 +208,8 @@ struct _scroll_window_t {
     struct wl_listener        activated_listener;
     /** Listener for @ref wlmtk_window_events_t::state_changed. */
     struct wl_listener        state_changed_listener;
+    /** Listener for @ref wlmtk_window_events_t::title_changed. */
+    struct wl_listener        title_changed_listener;
 };
 
 static scroll_window_t *_window(
@@ -252,6 +254,9 @@ static void _handle_activated(
     struct wl_listener *listener_ptr,
     void *data_ptr);
 static void _handle_state_changed(
+    struct wl_listener *listener_ptr,
+    void *data_ptr);
+static void _handle_title_changed(
     struct wl_listener *listener_ptr,
     void *data_ptr);
 static void _handle_frame(
@@ -853,6 +858,9 @@ scroll_window_t *_window(
     wlmtk_util_connect_listener_signal(
         &wlmtk_window_events(window_ptr)->state_changed,
         &w->state_changed_listener, _handle_state_changed);
+    wlmtk_util_connect_listener_signal(
+        &wlmtk_window_events(window_ptr)->title_changed,
+        &w->title_changed_listener, _handle_title_changed);
     return w;
 }
 
@@ -870,6 +878,7 @@ void _window_destroy(scroll_window_t *w)
             n, scroll_window_t, dlnode);
         if (other_ptr->slot_mate_ptr == w) other_ptr->slot_mate_ptr = NULL;
     }
+    wlmtk_util_disconnect_listener(&w->title_changed_listener);
     wlmtk_util_disconnect_listener(&w->state_changed_listener);
     wlmtk_util_disconnect_listener(&w->activated_listener);
     bs_dllist_remove(&scroll_ptr->windows, &w->dlnode);
@@ -908,6 +917,7 @@ void _window_take_out(scroll_window_t *w, bool focus_next)
     w->placed = false;
     w->covered = false;
     w->requested_width = 0;
+    wlmtk_window_set_tabs(w->window_ptr, NULL);
     wlmtk_element_set_clip(wlmtk_window_element(w->window_ptr), NULL);
     wlmtk_window_set_preferred_wlr_output(w->window_ptr, NULL);
 
@@ -942,6 +952,7 @@ void _window_leave(scroll_window_t *w, bool restore)
     w->entered = false;
     w->placed = false;
     w->requested_width = 0;
+    wlmtk_window_set_tabs(w->window_ptr, NULL);
     wlmtk_element_set_clip(wlmtk_window_element(w->window_ptr), NULL);
     wlmtk_window_set_preferred_wlr_output(w->window_ptr, NULL);
     w->scroll_ptr->owner.left(
@@ -1291,6 +1302,59 @@ static void _strip_show(
     }
 }
 
+/** Implements @ref wlmtk_tabs_t::select, for the window having the bar. */
+static void _tab_select(void *ud_ptr, size_t tab)
+{
+    scroll_window_t *w = ud_ptr;
+    strip_t *strip_ptr = w->strip_ptr;
+    int col = wz_scroll_find(&strip_ptr->s, (long)(intptr_t)w, NULL);
+    if (0 > col || (int)tab >= strip_ptr->s.col[col].n) return;
+    wz_scroll_activate(&strip_ptr->s, strip_ptr->s.col[col].id[tab]);
+    strip_ptr->keep_view = false;
+    _strip_activate(strip_ptr);
+    wlmaker_scroll_mark(w->scroll_ptr);
+}
+
+/** Implements @ref wlmtk_tabs_t::move: The tab shown stays the same. */
+static void _tab_move(void *ud_ptr, size_t tab, size_t to)
+{
+    scroll_window_t *w = ud_ptr;
+    wz_scroll *s = &w->strip_ptr->s;
+    int col = wz_scroll_find(s, (long)(intptr_t)w, NULL);
+    if (0 > col || (int)tab >= s->col[col].n ||
+        (int)to >= s->col[col].n) return;
+    long active_id = wz_scroll_active_id(s);
+    wz_scroll_put(s, s->col[col].id[tab], col, (int)(to > tab ? to + 1 : to));
+    wz_scroll_activate(s, (long)(intptr_t)w);
+    wz_scroll_activate(s, active_id);
+    wlmaker_scroll_mark(w->scroll_ptr);
+}
+
+/** Has the windows of the column show its tabs, if it has any. */
+static void _column_set_tabs(const wz_scroll_col *col_ptr)
+{
+    const char *titles[WZ_SCROLL_MAX_ROWS];
+    for (int r = 0; r < col_ptr->n; ++r) {
+        titles[r] = wlmtk_window_get_title(
+            ((scroll_window_t*)(intptr_t)col_ptr->id[r])->window_ptr);
+    }
+    wlmtk_tabs_t tabs = {
+        .titles_ptr = titles,
+        .count = (size_t)col_ptr->n,
+        .select = _tab_select,
+        .move = _tab_move
+    };
+    for (int r = 0; r < col_ptr->n; ++r) {
+        scroll_window_t *w = (scroll_window_t*)(intptr_t)col_ptr->id[r];
+        tabs.current = (size_t)r;
+        tabs.ud_ptr = w;
+        // With another decoration, the content needs another size.
+        if (wlmtk_window_set_tabs(
+                w->window_ptr, col_ptr->tabbed && 1 < col_ptr->n ?
+                &tabs : NULL)) w->requested_width = 0;
+    }
+}
+
 /** Has all windows of the strip in their place. */
 void _strip_settle(strip_t *strip_ptr)
 {
@@ -1329,6 +1393,9 @@ void _strip_arrange(strip_t *strip_ptr, bool animate)
         }
         scroll_ptr->items_ptr = items_ptr;
         scroll_ptr->items_size = 2 * n;
+    }
+    for (int c = 0; c < strip_ptr->s.ncol; ++c) {
+        _column_set_tabs(&strip_ptr->s.col[c]);
     }
     wz_view_ctx ctx = _strip_ctx(strip_ptr, o);
     _strip_fit(strip_ptr, &ctx);
@@ -1906,6 +1973,20 @@ void _handle_state_changed(
         strip_ptr->keep_view = false;
     }
     wlmaker_scroll_mark(scroll_ptr);
+}
+
+/* ------------------------------------------------------------------------- */
+/** Handles @ref wlmtk_window_events_t::title_changed: For the tabs. */
+void _handle_title_changed(
+    struct wl_listener *listener_ptr,
+    __UNUSED__ void *data_ptr)
+{
+    scroll_window_t *w = BS_CONTAINER_OF(
+        listener_ptr, scroll_window_t, title_changed_listener);
+    if (!w->scroll_ptr->active || NULL == w->strip_ptr) return;
+    const wz_scroll *s = &w->strip_ptr->s;
+    int col = wz_scroll_find(s, (long)(intptr_t)w, NULL);
+    if (0 <= col && s->col[col].tabbed) wlmaker_scroll_mark(w->scroll_ptr);
 }
 
 /* ------------------------------------------------------------------------- */

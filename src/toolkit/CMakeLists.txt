@@ -40,6 +40,7 @@ set(public_header_files
   root.h
   style.h
   surface.h
+  tabbar.h
   test.h
   tile.h
   titlebar.h
@@ -78,6 +79,7 @@ target_sources(wlmtoolkit_lib PRIVATE
   root.c
   style.c
   surface.c
+  tabbar.c
   test.c
   tile.c
   titlebar.c

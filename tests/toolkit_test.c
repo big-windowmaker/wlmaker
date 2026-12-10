@@ -50,6 +50,7 @@ const bs_test_set_t *toolkit_test_sets[] = {
     &wlmtk_style_test_set,
     &wlmtk_surface_test_set,
     &wlmtk_tile_test_set,
+    &wlmtk_tabbar_test_set,
     &wlmtk_titlebar_test_set,
     &wlmtk_titlebar_button_test_set,
     &wlmtk_titlebar_title_test_set,

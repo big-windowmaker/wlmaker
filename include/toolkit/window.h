@@ -39,6 +39,7 @@ typedef struct _wlmtk_window_style_ref_t wlmtk_window_style_ref_t;
 #include "menu.h"
 #include "resizebar.h"  // IWYU pragma: keep
 #include "style.h"
+#include "tabbar.h"
 #include "util.h"
 #include "workspace.h"  // IWYU pragma: keep
 
@@ -107,6 +108,9 @@ typedef struct {
      * `uint32_t*` with the WLR_EDGE_* bitmask.
      */
     struct wl_signal          tiled_changed;
+
+    /** Signals that the window's title changed. */
+    struct wl_signal          title_changed;
 } wlmtk_window_events_t;
 
 /** Style options for the window. */
@@ -566,6 +570,18 @@ wlmtk_menu_t *wlmtk_window_menu(wlmtk_window_t *window_ptr);
 void wlmtk_window_set_server_side_decorated(
     wlmtk_window_t *window_ptr,
     bool decorated);
+
+/**
+ * Sets the tabs shown above the title bar. They are hidden in fullscreen.
+ *
+ * @param window_ptr
+ * @param tabs_ptr            NULL for no tabs.
+ *
+ * @return Whether the decoration's size changed.
+ */
+bool wlmtk_window_set_tabs(
+    wlmtk_window_t *window_ptr,
+    const wlmtk_tabs_t *tabs_ptr);
 
 /**
  * Sets window options (currently: the modifier to move when dragging).
