@@ -88,6 +88,54 @@ void wlmtk_workspace_get_details(
     int *index_ptr);
 
 /**
+ * Renames the workspace.
+ *
+ * @param workspace_ptr
+ * @param name_ptr
+ *
+ * @return false if out of memory. The name stays as it was, then.
+ */
+bool wlmtk_workspace_set_name(
+    wlmtk_workspace_t *workspace_ptr,
+    const char *name_ptr);
+
+/**
+ * Sets the output the workspace is bound to. To be called through
+ * @ref wlmtk_desktop_set_workspace_output.
+ *
+ * @param workspace_ptr
+ * @param wlr_output_ptr      NULL to span all outputs.
+ */
+void wlmtk_workspace_set_wlr_output(
+    wlmtk_workspace_t *workspace_ptr,
+    struct wlr_output *wlr_output_ptr);
+
+/**
+ * @param workspace_ptr
+ *
+ * @return The output the workspace is bound to, or NULL if it spans them all.
+ */
+struct wlr_output *wlmtk_workspace_get_wlr_output(
+    wlmtk_workspace_t *workspace_ptr);
+
+/**
+ * Shows or hides the workspace's windows. To be called by the desktop, which
+ * has the workspaces of an output take turns.
+ *
+ * @param workspace_ptr
+ * @param shown
+ */
+void wlmtk_workspace_set_shown(wlmtk_workspace_t *workspace_ptr, bool shown);
+
+/**
+ * @param workspace_ptr
+ *
+ * @return Whether the workspace is on an output. Of these, only the desktop's
+ *     current one is also enabled.
+ */
+bool wlmtk_workspace_shown(wlmtk_workspace_t *workspace_ptr);
+
+/**
  * Refresh the output layout.
  *
  * Should be called whenever @ref wlmtk_workspace_t::wlr_output_layout_ptr is

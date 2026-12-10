@@ -171,6 +171,64 @@ void wlmtk_desktop_remove_workspace(
 wlmtk_workspace_t *wlmtk_desktop_get_current_workspace(wlmtk_desktop_t *desktop_ptr);
 
 /**
+ * Switches to `workspace_ptr`: It is shown, instead of the workspace that was
+ * on the same output(s), and becomes the current one.
+ *
+ * @param desktop_ptr
+ * @param workspace_ptr
+ */
+void wlmtk_desktop_switch_to_workspace(
+    wlmtk_desktop_t *desktop_ptr,
+    wlmtk_workspace_t *workspace_ptr);
+
+/**
+ * Shows `workspace_ptr` on its output, without giving it the focus if the
+ * current workspace is on another output.
+ *
+ * @param desktop_ptr
+ * @param workspace_ptr
+ */
+void wlmtk_desktop_show_workspace(
+    wlmtk_desktop_t *desktop_ptr,
+    wlmtk_workspace_t *workspace_ptr);
+
+/**
+ * Binds the workspace to an output. Workspaces bound to distinct outputs are
+ * shown at the same time; the ones of an output take turns, and are numbered
+ * on their own.
+ *
+ * @param desktop_ptr
+ * @param workspace_ptr
+ * @param wlr_output_ptr      NULL to span all outputs.
+ */
+void wlmtk_desktop_set_workspace_output(
+    wlmtk_desktop_t *desktop_ptr,
+    wlmtk_workspace_t *workspace_ptr,
+    struct wlr_output *wlr_output_ptr);
+
+/**
+ * @param desktop_ptr
+ * @param wlr_output_ptr
+ *
+ * @return The workspace shown on that output, or NULL.
+ */
+wlmtk_workspace_t *wlmtk_desktop_get_shown_workspace(
+    wlmtk_desktop_t *desktop_ptr,
+    struct wlr_output *wlr_output_ptr);
+
+/**
+ * Moves the workspace before another one in the order of workspaces.
+ *
+ * @param desktop_ptr
+ * @param workspace_ptr
+ * @param before_ptr          NULL to move it to the end.
+ */
+void wlmtk_desktop_move_workspace(
+    wlmtk_desktop_t *desktop_ptr,
+    wlmtk_workspace_t *workspace_ptr,
+    wlmtk_workspace_t *before_ptr);
+
+/**
  * Destroys the last workspace -- if it's not the only remaining workspace.
  * Like Window Maker: If it is the current workspace, switches to the one
  * before first. Windows on it are moved to the workspace before.
@@ -180,7 +238,8 @@ wlmtk_workspace_t *wlmtk_desktop_get_current_workspace(wlmtk_desktop_t *desktop_
 void wlmtk_desktop_destroy_last_workspace(wlmtk_desktop_t *desktop_ptr);
 
 /**
- * Switches to the next workspace.
+ * Switches to the next workspace. The ones spanning all outputs wrap around,
+ * the ones bound to an output do not.
  *
  * @param desktop_ptr
  */
@@ -194,7 +253,8 @@ void wlmtk_desktop_switch_to_next_workspace(wlmtk_desktop_t *desktop_ptr);
 void wlmtk_desktop_switch_to_previous_workspace(wlmtk_desktop_t *desktop_ptr);
 
 /**
- * Returns the workspace at position `index` (counting from 0).
+ * Returns the workspace at position `index` (counting from 0), among those on
+ * the same output as the current one.
  *
  * @param desktop_ptr
  * @param index

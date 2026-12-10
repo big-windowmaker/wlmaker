@@ -69,6 +69,8 @@ struct _wlmtk_workspace_t {
 
     /** Whether this workspace is enabled, ie. can have activated windows. */
     bool                      enabled;
+    /** See @ref wlmtk_workspace_shown. */
+    bool                      shown;
 
     /** List of toplevel windows. Via @ref wlmtk_window_t::dlnode. */
     bs_dllist_t               windows;
@@ -127,6 +129,8 @@ struct _wlmtk_workspace_t {
     // Elements below not owned by wlmtk_workspace_t.
     /** Output layout. */
     struct wlr_output_layout *wlr_output_layout_ptr;
+    /** The output the workspace is bound to. NULL: Spans all. */
+    struct wlr_output         *wlr_output_ptr;
 };
 
 /** Stores output extents, for sizing fullscreen and maximized surfaces. */
@@ -351,6 +355,49 @@ void wlmtk_workspace_get_details(
 {
     *index_ptr = workspace_ptr->index;
     *name_ptr_ptr = workspace_ptr->name_ptr;
+}
+
+/* ------------------------------------------------------------------------- */
+bool wlmtk_workspace_set_name(
+    wlmtk_workspace_t *workspace_ptr,
+    const char *name_ptr)
+{
+    char *new_name_ptr = logged_strdup(name_ptr);
+    if (NULL == new_name_ptr) return false;
+    free(workspace_ptr->name_ptr);
+    workspace_ptr->name_ptr = new_name_ptr;
+    return true;
+}
+
+/* ------------------------------------------------------------------------- */
+void wlmtk_workspace_set_wlr_output(
+    wlmtk_workspace_t *workspace_ptr,
+    struct wlr_output *wlr_output_ptr)
+{
+    workspace_ptr->wlr_output_ptr = wlr_output_ptr;
+}
+
+/* ------------------------------------------------------------------------- */
+struct wlr_output *wlmtk_workspace_get_wlr_output(
+    wlmtk_workspace_t *workspace_ptr)
+{
+    return workspace_ptr->wlr_output_ptr;
+}
+
+/* ------------------------------------------------------------------------- */
+void wlmtk_workspace_set_shown(wlmtk_workspace_t *workspace_ptr, bool shown)
+{
+    workspace_ptr->shown = shown;
+    wlmtk_element_set_visible(
+        &workspace_ptr->window_container.super_element, shown);
+    wlmtk_element_set_visible(
+        &workspace_ptr->fullscreen_container.super_element, shown);
+}
+
+/* ------------------------------------------------------------------------- */
+bool wlmtk_workspace_shown(wlmtk_workspace_t *workspace_ptr)
+{
+    return workspace_ptr->shown;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -721,6 +768,14 @@ void wlmtk_workspace_activate_window(
     wlmtk_workspace_t *workspace_ptr,
     wlmtk_window_t *window_ptr)
 {
+    // On another output than the current workspace: The focus goes there.
+    if (NULL != window_ptr && !workspace_ptr->enabled &&
+        workspace_ptr->shown && NULL != workspace_ptr->desktop_ptr &&
+        !wlmtk_desktop_locked(workspace_ptr->desktop_ptr)) {
+        wlmtk_desktop_switch_to_workspace(
+            workspace_ptr->desktop_ptr, workspace_ptr);
+    }
+
     // Nothing to do.
     if (workspace_ptr->activated_window_ptr == window_ptr) return;
 
@@ -1366,7 +1421,8 @@ void _wlmtk_workspace_place_window(wlmtk_workspace_t *workspace_ptr,
     wlmtk_element_get_position(wlmtk_window_element(window_ptr), &ex, &ey);
     int dx = wbox.x - ex, dy = wbox.y - ey;
 
-    // The output: Of the parent, the requested position, or the pointer.
+    // The output: Of the workspace, the parent, the requested position, or the
+    // pointer.
     double px, py;
     _wlmtk_workspace_pointer_position(workspace_ptr, &px, &py);
     struct wlr_box parent_box = {};
@@ -1378,8 +1434,11 @@ void _wlmtk_workspace_place_window(wlmtk_workspace_t *workspace_ptr,
         px = hint_ptr->x;
         py = hint_ptr->y;
     }
-    struct wlr_output *wlr_output_ptr = wlr_output_layout_output_at(
-        workspace_ptr->wlr_output_layout_ptr, px, py);
+    struct wlr_output *wlr_output_ptr = workspace_ptr->wlr_output_ptr;
+    if (NULL == wlr_output_ptr) {
+        wlr_output_ptr = wlr_output_layout_output_at(
+            workspace_ptr->wlr_output_layout_ptr, px, py);
+    }
     struct wlr_box usable = _wlmtk_workspace_usable_area(
         workspace_ptr, wlr_output_ptr);
     if (wlr_box_empty(&usable)) return;

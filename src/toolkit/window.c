@@ -311,6 +311,7 @@ wlmtk_window_t *wlmtk_window_create(
     // Create the window menu. It is kept hidden until invoked.
     window_ptr->window_menu_ptr = wlmtk_menu_create(menu_style_ref_ptr);
     if (NULL == window_ptr->window_menu_ptr) goto error;
+    wlmtk_menu_element(window_ptr->window_menu_ptr)->ignore_parent_clip = true;
     wlmtk_container_add_element(
         &window_ptr->content_container,
         wlmtk_menu_element(window_ptr->window_menu_ptr));
@@ -534,6 +535,8 @@ struct wlr_output *wlmtk_window_get_wlr_output(wlmtk_window_t *window_ptr)
 
     wlmtk_workspace_t *ws = wlmtk_window_get_workspace(window_ptr);
     if (NULL == ws) return NULL;
+    struct wlr_output *ws_output_ptr = wlmtk_workspace_get_wlr_output(ws);
+    if (NULL != ws_output_ptr) return ws_output_ptr;
     struct wlr_output_layout *ol = wlmtk_workspace_get_wlr_output_layout(ws);
     if (NULL == ol) return NULL;
 
