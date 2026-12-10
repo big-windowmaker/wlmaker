@@ -72,6 +72,9 @@ static bool _wlmtk_container_element_keyboard_sym(
 static void _wlmtk_container_element_layout(
     wlmtk_element_t *element_ptr);
 
+static void _wlmtk_container_element_apply_clip(
+    wlmtk_element_t *element_ptr);
+
 static void _wlmtk_container_handle_wlr_scene_tree_node_destroy(
     struct wl_listener *listener_ptr,
     __UNUSED__ void *data_ptr);
@@ -91,6 +94,7 @@ static const wlmtk_element_vmt_t container_element_vmt = {
     .keyboard_event = _wlmtk_container_element_keyboard_event,
     .keyboard_sym = _wlmtk_container_element_keyboard_sym,
     .layout = _wlmtk_container_element_layout,
+    .apply_clip = _wlmtk_container_element_apply_clip,
 };
 
 /* == Exported methods ===================================================== */
@@ -778,6 +782,19 @@ void _wlmtk_container_element_layout(wlmtk_element_t *element_ptr)
         &container_ptr->elements,
         _wlmtk_container_element_run_layout,
         NULL);
+}
+
+/* ------------------------------------------------------------------------- */
+/** Implements @ref wlmtk_element_vmt_t::apply_clip. Clips each element. */
+void _wlmtk_container_element_apply_clip(wlmtk_element_t *element_ptr)
+{
+    wlmtk_container_t *container_ptr = BS_CONTAINER_OF(
+        element_ptr, wlmtk_container_t, super_element);
+    for (bs_dllist_node_t *dlnode_ptr = container_ptr->elements.head_ptr;
+         dlnode_ptr != NULL;
+         dlnode_ptr = dlnode_ptr->next_ptr) {
+        wlmtk_element_update_clip(wlmtk_element_from_dlnode(dlnode_ptr));
+    }
 }
 
 /* ------------------------------------------------------------------------- */

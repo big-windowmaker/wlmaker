@@ -46,6 +46,7 @@ static void _wlmtk_buffer_element_get_dimensions(
 static bool _wlmtk_buffer_element_pointer_accepts_motion(
     wlmtk_element_t *element_ptr,
     wlmtk_pointer_motion_event_t *motion_event_ptr);
+static void _wlmtk_buffer_element_apply_clip(wlmtk_element_t *element_ptr);
 static void _wlmtk_buffer_handle_wlr_scene_buffer_node_destroy(
     struct wl_listener *listener_ptr,
     void *data_ptr);
@@ -60,6 +61,7 @@ static const wlmtk_element_vmt_t buffer_element_vmt = {
     .create_scene_node = _wlmtk_buffer_element_create_scene_node,
     .get_dimensions = _wlmtk_buffer_element_get_dimensions,
     .pointer_accepts_motion = _wlmtk_buffer_element_pointer_accepts_motion,
+    .apply_clip = _wlmtk_buffer_element_apply_clip,
 };
 
 /* == Exported methods ===================================================== */
@@ -121,6 +123,7 @@ void wlmtk_buffer_set(
         wlr_scene_buffer_set_buffer(
             buffer_ptr->wlr_scene_buffer_ptr,
             buffer_ptr->wlr_buffer_ptr);
+        _wlmtk_buffer_element_apply_clip(&buffer_ptr->super_element);
     }
 }
 
@@ -215,7 +218,37 @@ bool _wlmtk_buffer_element_pointer_accepts_motion(
             0 <= motion_event_ptr->x &&
             motion_event_ptr->x < buffer_ptr->wlr_buffer_ptr->width &&
             0 <= motion_event_ptr->y &&
-            motion_event_ptr->y < buffer_ptr->wlr_buffer_ptr->height);
+            motion_event_ptr->y < buffer_ptr->wlr_buffer_ptr->height &&
+            !wlmtk_element_clips_point(
+                element_ptr, motion_event_ptr->x, motion_event_ptr->y));
+}
+
+/* ------------------------------------------------------------------------- */
+/** Implements @ref wlmtk_element_vmt_t::apply_clip. Shows part of it. */
+void _wlmtk_buffer_element_apply_clip(wlmtk_element_t *element_ptr)
+{
+    wlmtk_buffer_t *buffer_ptr = BS_CONTAINER_OF(
+        element_ptr, wlmtk_buffer_t, super_element);
+    if (NULL == buffer_ptr->wlr_scene_buffer_ptr ||
+        NULL == buffer_ptr->wlr_buffer_ptr) return;
+
+    struct wlr_box box = wlmtk_element_clip_leaf(
+        element_ptr,
+        buffer_ptr->wlr_buffer_ptr->width,
+        buffer_ptr->wlr_buffer_ptr->height);
+    if (element_ptr->clipped) {
+        struct wlr_fbox src = {
+            .x = box.x, .y = box.y,
+            .width = box.width, .height = box.height };
+        wlr_scene_buffer_set_source_box(
+            buffer_ptr->wlr_scene_buffer_ptr, &src);
+        wlr_scene_buffer_set_dest_size(
+            buffer_ptr->wlr_scene_buffer_ptr, box.width, box.height);
+    } else {
+        wlr_scene_buffer_set_source_box(
+            buffer_ptr->wlr_scene_buffer_ptr, NULL);
+        wlr_scene_buffer_set_dest_size(buffer_ptr->wlr_scene_buffer_ptr, 0, 0);
+    }
 }
 
 /* ------------------------------------------------------------------------- */

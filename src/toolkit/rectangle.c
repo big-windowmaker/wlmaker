@@ -70,6 +70,7 @@ static void _wlmtk_rectangle_get_dimensions(
     int *y1_ptr,
     int *x2_ptr,
     int *y2_ptr);
+static void _wlmtk_rectangle_element_apply_clip(wlmtk_element_t *element_ptr);
 static void _wlmtk_rectangle_handle_wlr_scene_rect_node_destroy(
     struct wl_listener *listener_ptr,
     void *data_ptr);
@@ -85,6 +86,7 @@ static const wlmtk_element_vmt_t _wlmtk_rectangle_element_vmt = {
     .create_scene_node = _wlmtk_rectangle_element_create_scene_node,
     .pointer_accepts_motion = _wlmtk_rectangle_element_pointer_accepts_motion,
     .get_dimensions = _wlmtk_rectangle_get_dimensions,
+    .apply_clip = _wlmtk_rectangle_element_apply_clip,
 };
 
 /* == Exported methods ===================================================== */
@@ -140,12 +142,7 @@ void wlmtk_rectangle_set_size(
     rectangle_ptr->width = width;
     rectangle_ptr->height = height;
 
-    if (NULL != rectangle_ptr->wlr_scene_rect_ptr) {
-        wlr_scene_rect_set_size(
-            rectangle_ptr->wlr_scene_rect_ptr,
-            rectangle_ptr->width,
-            rectangle_ptr->height);
-    }
+    _wlmtk_rectangle_element_apply_clip(&rectangle_ptr->super_element);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -232,7 +229,8 @@ bool _wlmtk_rectangle_element_pointer_accepts_motion(
     wlmtk_rectangle_t *rectangle_ptr = BS_CONTAINER_OF(
         element_ptr, wlmtk_rectangle_t, super_element);
     return  (0 <= mev_ptr->x && mev_ptr->x < rectangle_ptr->width &&
-             0 <= mev_ptr->y && mev_ptr->y < rectangle_ptr->height);
+             0 <= mev_ptr->y && mev_ptr->y < rectangle_ptr->height &&
+             !wlmtk_element_clips_point(element_ptr, mev_ptr->x, mev_ptr->y));
 }
 
 /* ------------------------------------------------------------------------- */
@@ -258,6 +256,20 @@ void _wlmtk_rectangle_get_dimensions(
     if (NULL != y1_ptr) *y1_ptr = 0;
     if (NULL != x2_ptr) *x2_ptr = rectangle_ptr->width;
     if (NULL != y2_ptr) *y2_ptr = rectangle_ptr->height;
+}
+
+/* ------------------------------------------------------------------------- */
+/** Implements @ref wlmtk_element_vmt_t::apply_clip. Sizes the rectangle. */
+void _wlmtk_rectangle_element_apply_clip(wlmtk_element_t *element_ptr)
+{
+    wlmtk_rectangle_t *rectangle_ptr = BS_CONTAINER_OF(
+        element_ptr, wlmtk_rectangle_t, super_element);
+    if (NULL == rectangle_ptr->wlr_scene_rect_ptr) return;
+
+    struct wlr_box box = wlmtk_element_clip_leaf(
+        element_ptr, rectangle_ptr->width, rectangle_ptr->height);
+    wlr_scene_rect_set_size(
+        rectangle_ptr->wlr_scene_rect_ptr, box.width, box.height);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -295,12 +307,14 @@ void _wlmtk_rectangle_handle_element_pointer_enter(
 static void test_create_destroy(bs_test_t *test_ptr);
 static void test_create_destroy_scene(bs_test_t *test_ptr);
 static void test_pointer_motion(bs_test_t *test_ptr);
+static void test_clip(bs_test_t *test_ptr);
 
 /** Test cases */
 static const bs_test_case_t _wlmtk_rectangle_test_cases[] = {
     { 1, "create_destroy", test_create_destroy },
     { 1, "create_destroy_scene", test_create_destroy_scene },
     { 1, "pointer_motion", test_pointer_motion },
+    { 1, "clip", test_clip },
     BS_TEST_CASE_SENTINEL()
 };
 
@@ -378,6 +392,62 @@ void test_pointer_motion(bs_test_t *test_ptr)
     BS_TEST_VERIFY_FALSE(test_ptr, wlmtk_element_pointer_motion(e, &mev));
 
     wlmtk_rectangle_destroy(rectangle_ptr);
+}
+
+/* ------------------------------------------------------------------------- */
+/** The clip of a container shows, and takes the pointer for, a part only. */
+void test_clip(bs_test_t *test_ptr)
+{
+    struct wlr_scene *scene_ptr = wlr_scene_create();
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, scene_ptr);
+    wlmtk_container_t c;
+    BS_TEST_VERIFY_TRUE_OR_RETURN(
+        test_ptr, wlmtk_container_init_attached(&c, &scene_ptr->tree));
+    wlmtk_element_set_visible(&c.super_element, true);
+    wlmtk_rectangle_t *r_ptr = wlmtk_rectangle_create(100, 50, 0xff102030);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, r_ptr);
+    wlmtk_element_t *e_ptr = wlmtk_rectangle_element(r_ptr);
+    wlmtk_element_set_visible(e_ptr, true);
+    wlmtk_element_set_position(e_ptr, 10, 0);
+    wlmtk_container_add_element(&c, e_ptr);
+
+    // From x = 40 in the container, ie. 30 within the rectangle.
+    struct wlr_box clip = { .x = 40, .width = 500, .height = 20 };
+    wlmtk_element_set_clip(&c.super_element, &clip);
+    BS_TEST_VERIFY_EQ(test_ptr, 70, r_ptr->wlr_scene_rect_ptr->width);
+    BS_TEST_VERIFY_EQ(test_ptr, 20, r_ptr->wlr_scene_rect_ptr->height);
+    BS_TEST_VERIFY_EQ(test_ptr, 40, r_ptr->wlr_scene_rect_ptr->node.x);
+    int x, y;
+    wlmtk_element_get_position(e_ptr, &x, &y);
+    BS_TEST_VERIFY_EQ(test_ptr, 10, x);
+
+    wlmtk_pointer_motion_event_t m = { .x = 39, .y = 5 };
+    BS_TEST_VERIFY_FALSE(
+        test_ptr, wlmtk_element_pointer_motion(&c.super_element, &m));
+    m = (wlmtk_pointer_motion_event_t){ .x = 41, .y = 5 };
+    BS_TEST_VERIFY_TRUE(
+        test_ptr, wlmtk_element_pointer_motion(&c.super_element, &m));
+
+    // Moving the rectangle within the clip shows more of it.
+    wlmtk_element_set_position(e_ptr, 30, 0);
+    BS_TEST_VERIFY_EQ(test_ptr, 90, r_ptr->wlr_scene_rect_ptr->width);
+
+    // An empty clip hides it, while it stays visible to the toolkit.
+    wlmtk_element_set_clip(&c.super_element, &(struct wlr_box){});
+    BS_TEST_VERIFY_FALSE(test_ptr, r_ptr->wlr_scene_rect_ptr->node.enabled);
+    BS_TEST_VERIFY_TRUE(test_ptr, e_ptr->visible);
+    BS_TEST_VERIFY_FALSE(
+        test_ptr, wlmtk_element_pointer_motion(&c.super_element, &m));
+
+    wlmtk_element_set_clip(&c.super_element, NULL);
+    BS_TEST_VERIFY_TRUE(test_ptr, r_ptr->wlr_scene_rect_ptr->node.enabled);
+    BS_TEST_VERIFY_EQ(test_ptr, 100, r_ptr->wlr_scene_rect_ptr->width);
+    BS_TEST_VERIFY_EQ(test_ptr, 30, r_ptr->wlr_scene_rect_ptr->node.x);
+
+    wlmtk_container_remove_element(&c, e_ptr);
+    wlmtk_element_destroy(e_ptr);
+    wlmtk_container_fini(&c);
+    wlr_scene_node_destroy(&scene_ptr->tree.node);
 }
 
 /* == End of rectangle.c =================================================== */

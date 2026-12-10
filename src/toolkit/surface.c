@@ -153,7 +153,7 @@ static void _wlmtk_surface_handle_element_pointer_motion(
     struct wl_listener *listener_ptr,
     void *data_ptr);
 
-static void _wlmtk_surface_apply_clip(wlmtk_surface_t *surface_ptr);
+static void _wlmtk_surface_element_apply_clip(wlmtk_element_t *element_ptr);
 static void _wlmtk_surface_commit_size(
     wlmtk_surface_t *surface_ptr,
     int width,
@@ -174,6 +174,7 @@ static const wlmtk_element_vmt_t surface_element_vmt = {
     .pointer_axis = _wlmtk_surface_element_pointer_axis,
     .pointer_grab_cancel = _wlmtk_surface_element_pointer_grab_cancel,
     .keyboard_event = _wlmtk_surface_element_keyboard_event,
+    .apply_clip = _wlmtk_surface_element_apply_clip,
 };
 
 /* == Exported methods ===================================================== */
@@ -478,7 +479,6 @@ struct wlr_scene_node *_wlmtk_surface_element_create_scene_node(
             wlr_scene_tree_ptr, surface_ptr->wlr_surface_ptr);
     }
     if (NULL == surface_ptr->wlr_scene_tree_ptr) return NULL;
-    _wlmtk_surface_apply_clip(surface_ptr);
 
     wlmtk_util_connect_listener_signal(
         &surface_ptr->wlr_scene_tree_ptr->node.events.destroy,
@@ -750,21 +750,42 @@ void _wlmtk_surface_handle_surface_commit(
         width = surface_ptr->wlr_xdg_surface_ptr->geometry.width;
         height = surface_ptr->wlr_xdg_surface_ptr->geometry.height;
     }
-    _wlmtk_surface_apply_clip(surface_ptr);
+    _wlmtk_surface_element_apply_clip(&surface_ptr->super_element);
     _wlmtk_surface_commit_size(surface_ptr, width, height);
 }
 
 /* ------------------------------------------------------------------------- */
-/** Crops an XDG surface to its window geometry, if requested. */
-void _wlmtk_surface_apply_clip(wlmtk_surface_t *surface_ptr)
+/**
+ * Implements @ref wlmtk_element_vmt_t::apply_clip. Crops the surface and its
+ * sub-surfaces to the element's clip and, if requested, to the XDG surface's
+ * window geometry.
+ *
+ * @param element_ptr
+ */
+void _wlmtk_surface_element_apply_clip(wlmtk_element_t *element_ptr)
 {
-    if (NULL == surface_ptr->wlr_xdg_surface_ptr ||
-        NULL == surface_ptr->wlr_scene_tree_ptr) return;
-    struct wlr_box geo = surface_ptr->wlr_xdg_surface_ptr->geometry;
+    wlmtk_surface_t *surface_ptr = BS_CONTAINER_OF(
+        element_ptr, wlmtk_surface_t, super_element);
+    if (NULL == surface_ptr->wlr_scene_tree_ptr) return;
+
+    // The element's origin is the top left of the window geometry; the scene
+    // clips relative to the surface.
+    struct wlr_box geometry = {};
+    if (NULL != surface_ptr->wlr_xdg_surface_ptr) {
+        geometry = surface_ptr->wlr_xdg_surface_ptr->geometry;
+    }
+    bool crop = surface_ptr->clip_to_geometry && !wlr_box_empty(&geometry);
+    struct wlr_box box = geometry;
+    if (element_ptr->clipped && !wlr_box_empty(&element_ptr->clip)) {
+        box = element_ptr->clip;
+        box.x += geometry.x;
+        box.y += geometry.y;
+        // No overlap with the geometry: The parent hides the surface.
+        if (crop) wlr_box_intersection(&box, &box, &geometry);
+        crop = true;
+    }
     wlr_scene_subsurface_tree_set_clip(
-        &surface_ptr->wlr_scene_tree_ptr->node,
-        surface_ptr->clip_to_geometry && 0 < geo.width && 0 < geo.height ?
-        &geo : NULL);
+        &surface_ptr->wlr_scene_tree_ptr->node, crop ? &box : NULL);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -772,7 +793,7 @@ void wlmtk_surface_set_clip_to_geometry(wlmtk_surface_t *surface_ptr,
                                         bool clip)
 {
     surface_ptr->clip_to_geometry = clip;
-    _wlmtk_surface_apply_clip(surface_ptr);
+    _wlmtk_surface_element_apply_clip(&surface_ptr->super_element);
 }
 
 /* ------------------------------------------------------------------------- */

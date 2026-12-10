@@ -106,6 +106,7 @@ wlmaker_xdg_popup_t *wlmaker_xdg_popup_create(
         wlmaker_xdg_popup_destroy(wlmaker_xdg_popup_ptr);
         return NULL;
     }
+    wlmaker_xdg_popup_element(wlmaker_xdg_popup_ptr)->ignore_parent_clip = true;
     wlmtk_element_set_visible(
         wlmaker_xdg_popup_element(wlmaker_xdg_popup_ptr), true);
 
