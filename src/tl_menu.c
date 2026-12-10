@@ -298,11 +298,16 @@ void _wlmaker_tl_menu_handle_workspace_changed(
     wlmaker_tl_menu_t *tl_menu_ptr = BS_CONTAINER_OF(
         listener_ptr, wlmaker_tl_menu_t, workspace_changed_listener);
 
-    // Flush, then rebuild the workspaces submenu.
-    while (0 < wlmtk_menu_items_size(tl_menu_ptr->workspaces_submenu_ptr)) {
+    // Destroy, then rebuild the workspaces submenu.
+    bs_dllist_node_t *dlnode_ptr;
+    while (NULL != (dlnode_ptr = bs_dllist_pop_front(
+                        &tl_menu_ptr->submenu_items))) {
+        wlmtk_menu_item_t *menu_item_ptr = BS_CONTAINER_OF(
+            dlnode_ptr, wlmaker_tl_menu_ws_item_t, dlnode)->menu_item_ptr;
         wlmtk_menu_remove_item(
-            tl_menu_ptr->workspaces_submenu_ptr,
-            wlmtk_menu_item_at(tl_menu_ptr->workspaces_submenu_ptr, 0));
+            tl_menu_ptr->workspaces_submenu_ptr, menu_item_ptr);
+        // Its destroy handler frees the holder.
+        wlmtk_menu_item_destroy(menu_item_ptr);
     }
     wlmtk_desktop_for_each_workspace(
         tl_menu_ptr->server_ptr->desktop_ptr,
