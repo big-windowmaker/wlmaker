@@ -166,6 +166,20 @@ typedef struct {
 /** What the overlay shows. */
 enum { OV_ZONES = 0, OV_TILE, OV_PICKER, OV_PREVIEW, OV_DROP };
 
+/** Digests of what the `events` subscribers are told about. */
+typedef struct {
+    /** The mode. */
+    uint64_t                  mode;
+    /** Outputs: Their places and sizes. */
+    uint64_t                  outputs;
+    /** Workspaces: Order, names, outputs, the shown and the current ones. */
+    uint64_t                  workspaces;
+    /** Columns of the strips shown, and which of them are in view. */
+    uint64_t                  layout;
+    /** The surface with the keyboard. */
+    uint64_t                  focus;
+} zones_digest_t;
+
 /** State of the zones. */
 struct zones_conn;
 
@@ -301,6 +315,10 @@ struct _wlmaker_zones_t {
     struct stat               sock_stat;
     /** Clients being read, without ever blocking the compositor. */
     struct zones_conn         *conn_ptr[8];
+    /** Idle source: Tells the subscribers what changed. NULL if none due. */
+    struct wl_event_source    *events_source_ptr;
+    /** What the subscribers were last told. */
+    zones_digest_t            digest;
     /** Timer: Relayout of the tiling, coalesced. */
     struct wl_event_source    *tile_timer_ptr;
     /** Timer: Hides a preview. */
@@ -326,12 +344,15 @@ struct _wlmaker_zones_t {
     struct wl_listener        usable_area_listener;
     /** Listener for wlr_output_layout::events.change (hotplug, mode, scale). */
     struct wl_listener        output_layout_change_listener;
+    /** Listener for the seat's `keyboard_state.events.focus_change`. */
+    struct wl_listener        focus_change_listener;
 };
 
 static void _wlmaker_zones_overlay_hide(wlmaker_zones_t *zones_ptr);
 static void _wlmaker_zones_redraw(wlmaker_zones_t *zones_ptr);
 static void _wlmaker_zones_tile_mark(wlmaker_zones_t *zones_ptr);
 static int _wlmaker_zones_tile_run(void *data_ptr);
+static void _events_mark(wlmaker_zones_t *zones_ptr);
 static void _picker_close(wlmaker_zones_t *zones_ptr);
 static void _drag_update(wlmaker_zones_t *zones_ptr);
 static void _wlmaker_zones_apply_drag_modifier(wlmaker_zones_t *zones_ptr,
@@ -2177,6 +2198,7 @@ static void _scroll_arranged(void *ud_ptr)
 {
     wlmaker_zones_t *zones_ptr = ud_ptr;
     wlmaker_overview_mark(zones_ptr->overview_ptr);
+    _events_mark(zones_ptr);
 }
 
 /** Implements the `keep` argument of @ref wlmaker_scroll_leave. */
@@ -2217,6 +2239,7 @@ static void _scroll_enter(wlmaker_zones_t *zones_ptr)
 int _wlmaker_zones_tile_run(void *data_ptr)
 {
     wlmaker_zones_t *zones_ptr = data_ptr;
+    _events_mark(zones_ptr);
     wlmtk_workspace_t *ws_ptr = wlmtk_desktop_get_current_workspace(
         zones_ptr->server_ptr->desktop_ptr);
     if (NULL == ws_ptr) return 0;
@@ -2550,6 +2573,7 @@ static void _wlmaker_zones_handle_output_layout_change(
     wlmaker_dynamic_workspaces_outputs_changed(zones_ptr->dynamic_ptr);
     wlmaker_scroll_outputs_changed(zones_ptr->scroll_ptr);
     _wlmaker_zones_tile_mark(zones_ptr);
+    _events_mark(zones_ptr);
 }
 
 static void _wlmaker_zones_handle_workspace_changed(
@@ -2559,6 +2583,15 @@ static void _wlmaker_zones_handle_workspace_changed(
         listener_ptr, wlmaker_zones_t, workspace_changed_listener);
     _picker_close(zones_ptr);
     _wlmaker_zones_tile_mark(zones_ptr);
+    _events_mark(zones_ptr);
+}
+
+/** The keyboard went to another surface. */
+static void _handle_focus_change(
+    struct wl_listener *listener_ptr, __UNUSED__ void *data_ptr)
+{
+    _events_mark(BS_CONTAINER_OF(
+        listener_ptr, wlmaker_zones_t, focus_change_listener));
 }
 
 /* == Commands ============================================================= */
@@ -3747,7 +3780,12 @@ struct zones_conn {
     size_t                    len;
     /** The command line. */
     char                      line[WZ_IPC_MAX];
+    /** Whether it gets the events, instead of one reply. */
+    bool                      events;
 };
+
+/** Subscribers to the events, at most: The others take commands. */
+#define ZONES_SUBSCRIBERS_MAX 4
 
 /** Closes a client and forgets it. */
 static void _zones_conn_close(struct zones_conn *conn_ptr)
@@ -3761,10 +3799,146 @@ static void _zones_conn_close(struct zones_conn *conn_ptr)
     free(conn_ptr);
 }
 
+/** Mixes a value into a digest. */
+static uint64_t _mix(uint64_t digest, uint64_t value)
+{
+    digest = (digest ^ value) * 0x100000001b3ULL;
+    return digest ^ (digest >> 29);
+}
+
+/** Iterator: Mixes a workspace into the digest at `ud_ptr`. */
+static void _digest_workspace(bs_dllist_node_t *dlnode_ptr, void *ud_ptr)
+{
+    uint64_t *digest_ptr = ud_ptr;
+    wlmtk_workspace_t *ws_ptr = wlmtk_workspace_from_dlnode(dlnode_ptr);
+    const char *name_ptr;
+    int number;
+    wlmtk_workspace_get_details(ws_ptr, &name_ptr, &number);
+    uint64_t d = _mix(*digest_ptr, (uintptr_t)ws_ptr);
+    d = _mix(d, (uintptr_t)wlmtk_workspace_get_wlr_output(ws_ptr));
+    d = _mix(d, (uint64_t)number << 1 | wlmtk_workspace_shown(ws_ptr));
+    for (const char *c = name_ptr; NULL != c && '\0' != *c; ++c) d = _mix(d, (uint8_t)*c);
+    *digest_ptr = d;
+}
+
+/** @return Digests of what the subscribers are told about. */
+static zones_digest_t _digest(wlmaker_zones_t *zones_ptr)
+{
+    wlmaker_server_t *server_ptr = zones_ptr->server_ptr;
+    zones_digest_t d = {
+        .mode = wz_config_mode(&zones_ptr->cfg),
+        .workspaces = _mix(0, (uintptr_t)wlmtk_desktop_get_current_workspace(
+                               server_ptr->desktop_ptr)),
+        .focus = (uintptr_t)server_ptr->wlr_seat_ptr->keyboard_state.focused_surface
+    };
+    wlmtk_desktop_for_each_workspace(
+        server_ptr->desktop_ptr, _digest_workspace, &d.workspaces);
+
+    struct wlr_output_layout_output *lo;
+    wl_list_for_each(lo, &server_ptr->wlr_output_layout_ptr->outputs, link) {
+        struct wlr_box box;
+        wlr_output_layout_get_box(server_ptr->wlr_output_layout_ptr, lo->output, &box);
+        d.outputs = _mix(_mix(_mix(d.outputs, (uintptr_t)lo->output),
+                              (uint64_t)(uint32_t)box.x << 32 | (uint32_t)box.y),
+                         (uint64_t)(uint32_t)box.width << 32 | (uint32_t)box.height);
+
+        wlmaker_scroll_strip_t strip;
+        if (!wlmaker_scroll_get_strip(
+                zones_ptr->scroll_ptr,
+                wlmtk_desktop_get_shown_workspace(server_ptr->desktop_ptr, lo->output),
+                lo->output, &strip)) continue;
+        const wz_scroll *s = strip.scroll_ptr;
+        d.layout = _mix(_mix(_mix(d.layout, (uintptr_t)lo->output), s->active),
+                        (uint64_t)(uint32_t)strip.nleft << 32 | (uint32_t)strip.nright);
+        for (int c = 0; c < s->ncol; ++c) {
+            const wz_scroll_col *col_ptr = &s->col[c];
+            d.layout = _mix(_mix(d.layout, (uint64_t)(uint32_t)col_ptr->width << 32 |
+                                 (uint32_t)col_ptr->active),
+                            (uint64_t)(0 < col_ptr->restore) << 1 | (0 != col_ptr->tabbed));
+            for (int r = 0; r < col_ptr->n; ++r) d.layout = _mix(d.layout, (uint64_t)col_ptr->id[r]);
+        }
+    }
+    return d;
+}
+
+/** @return The number of subscribers to the events. */
+static size_t _subscribers(const wlmaker_zones_t *zones_ptr)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < sizeof(zones_ptr->conn_ptr) / sizeof(zones_ptr->conn_ptr[0]); ++i) {
+        n += NULL != zones_ptr->conn_ptr[i] && zones_ptr->conn_ptr[i]->events;
+    }
+    return n;
+}
+
+/** Tells the subscribers what changed, one line each. A full queue drops one. */
+static void _events_send(void *data_ptr)
+{
+    wlmaker_zones_t *zones_ptr = data_ptr;
+    zones_ptr->events_source_ptr = NULL;
+    zones_digest_t d = _digest(zones_ptr);
+    const struct { uint64_t now, was; const char *line_ptr; } kinds[] = {
+        { d.mode, zones_ptr->digest.mode, "{\"event\":\"mode\"}\n" },
+        { d.outputs, zones_ptr->digest.outputs, "{\"event\":\"output\"}\n" },
+        { d.workspaces, zones_ptr->digest.workspaces, "{\"event\":\"workspace\"}\n" },
+        { d.layout, zones_ptr->digest.layout, "{\"event\":\"layout\"}\n" },
+        { d.focus, zones_ptr->digest.focus, "{\"event\":\"focus\"}\n" },
+    };
+    zones_ptr->digest = d;
+    char out[160] = "";
+    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
+        if (kinds[i].now != kinds[i].was) strcat(out, kinds[i].line_ptr);
+    }
+    size_t len = strlen(out);
+    if (0 == len) return;
+    for (size_t i = 0; i < sizeof(zones_ptr->conn_ptr) / sizeof(zones_ptr->conn_ptr[0]); ++i) {
+        struct zones_conn *conn_ptr = zones_ptr->conn_ptr[i];
+        if (NULL == conn_ptr || !conn_ptr->events) continue;
+        if ((ssize_t)len != send(conn_ptr->fd, out, len, MSG_NOSIGNAL | MSG_DONTWAIT)) {
+            _zones_conn_close(conn_ptr);
+        }
+    }
+}
+
+/** Something may have changed: The subscribers hear of it once idle. */
+static void _events_mark(wlmaker_zones_t *zones_ptr)
+{
+    if (NULL != zones_ptr->events_source_ptr || 0 == _subscribers(zones_ptr)) return;
+    zones_ptr->events_source_ptr = wl_event_loop_add_idle(
+        wl_display_get_event_loop(zones_ptr->server_ptr->wl_display_ptr),
+        _events_send, zones_ptr);
+}
+
+/** The client asked for the events: It stays connected to hear of them. */
+static void _events_subscribe(struct zones_conn *conn_ptr)
+{
+    wlmaker_zones_t *zones_ptr = conn_ptr->zones_ptr;
+    size_t subscribers = _subscribers(zones_ptr);
+    if (ZONES_SUBSCRIBERS_MAX <= subscribers) {
+        static const char full[] = "error=assinantes demais\n";
+        (void)!send(conn_ptr->fd, full, sizeof(full) - 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+        _zones_conn_close(conn_ptr);
+        return;
+    }
+    // The first one starts from what is now; others keep what is pending.
+    if (0 == subscribers) zones_ptr->digest = _digest(zones_ptr);
+    conn_ptr->events = true;
+    conn_ptr->len = 0;
+}
+
 /** Bytes from a client: once the line is complete, one command, one reply. */
 static int _zones_conn_readable(int fd, __UNUSED__ uint32_t mask, void *data_ptr)
 {
     struct zones_conn *conn_ptr = data_ptr;
+    if (conn_ptr->events) {
+        // A subscriber only listens: Bytes from it are ignored, until it leaves.
+        char discard[256];
+        ssize_t n = recv(fd, discard, sizeof(discard), MSG_DONTWAIT);
+        if (0 == n || (0 > n && EAGAIN != errno && EINTR != errno)) {
+            _zones_conn_close(conn_ptr);
+        }
+        return 0;
+    }
     ssize_t n = recv(fd, conn_ptr->line + conn_ptr->len,
                      sizeof(conn_ptr->line) - 1 - conn_ptr->len, MSG_DONTWAIT);
     if (0 > n && (EAGAIN == errno || EINTR == errno)) return 0;
@@ -3775,6 +3949,11 @@ static int _zones_conn_readable(int fd, __UNUSED__ uint32_t mask, void *data_ptr
             conn_ptr->len < sizeof(conn_ptr->line) - 1) {
             return 0;  // More to come.
         }
+    }
+    if (6 == strcspn(conn_ptr->line, "\r\n") &&
+        0 == strncmp(conn_ptr->line, "events", 6)) {
+        _events_subscribe(conn_ptr);
+        return 0;
     }
     if (0 < conn_ptr->len) {
         static char out[131072];
@@ -3913,6 +4092,8 @@ wlmaker_zones_t *wlmaker_zones_create(wlmaker_server_t *server_ptr)
         &zones_ptr->usable_area_listener, _wlmaker_zones_handle_usable_area);
     wlmtk_util_connect_listener_signal(&server_ptr->wlr_output_layout_ptr->events.change,
         &zones_ptr->output_layout_change_listener, _wlmaker_zones_handle_output_layout_change);
+    wlmtk_util_connect_listener_signal(&server_ptr->wlr_seat_ptr->keyboard_state.events.focus_change,
+        &zones_ptr->focus_change_listener, _handle_focus_change);
 
     struct wl_event_loop *loop_ptr = wl_display_get_event_loop(server_ptr->wl_display_ptr);
     zones_ptr->tile_timer_ptr = wl_event_loop_add_timer(
@@ -3985,6 +4166,10 @@ void wlmaker_zones_destroy(wlmaker_zones_t *zones_ptr)
     for (size_t i = 0; i < sizeof(timers) / sizeof(timers[0]); ++i) {
         if (NULL != timers[i]) wl_event_source_remove(timers[i]);
     }
+    if (NULL != zones_ptr->events_source_ptr) {
+        wl_event_source_remove(zones_ptr->events_source_ptr);
+    }
+    wlmtk_util_disconnect_listener(&zones_ptr->focus_change_listener);
     wlmtk_util_disconnect_listener(&zones_ptr->output_layout_change_listener);
     wlmtk_util_disconnect_listener(&zones_ptr->usable_area_listener);
     wlmtk_util_disconnect_listener(&zones_ptr->workspace_changed_listener);
