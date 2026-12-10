@@ -207,6 +207,20 @@ void wlmtk_desktop_set_workspace_output(
     struct wlr_output *wlr_output_ptr);
 
 /**
+ * Names the workspace, and signals workspace_changed.
+ *
+ * @param desktop_ptr
+ * @param workspace_ptr
+ * @param name_ptr            UTF-8. Is copied.
+ *
+ * @return true on success.
+ */
+bool wlmtk_desktop_set_workspace_name(
+    wlmtk_desktop_t *desktop_ptr,
+    wlmtk_workspace_t *workspace_ptr,
+    const char *name_ptr);
+
+/**
  * @param desktop_ptr
  * @param wlr_output_ptr
  *

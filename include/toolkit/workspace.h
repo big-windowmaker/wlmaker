@@ -100,8 +100,8 @@ bool wlmtk_workspace_set_name(
     const char *name_ptr);
 
 /**
- * Sets the output the workspace is bound to. To be called through
- * @ref wlmtk_desktop_set_workspace_output.
+ * Sets the output the workspace is bound to, and has the windows move there.
+ * To be called through @ref wlmtk_desktop_set_workspace_output.
  *
  * @param workspace_ptr
  * @param wlr_output_ptr      NULL to span all outputs.
@@ -109,6 +109,19 @@ bool wlmtk_workspace_set_name(
 void wlmtk_workspace_set_wlr_output(
     wlmtk_workspace_t *workspace_ptr,
     struct wlr_output *wlr_output_ptr);
+
+/**
+ * Moves the window from one area to another, eg. of outputs: To the same place
+ * there, as far as it fits. A window that is there already stays.
+ *
+ * @param window_ptr          Must be mapped.
+ * @param from_ptr
+ * @param to_ptr
+ */
+void wlmtk_workspace_shift_window(
+    wlmtk_window_t *window_ptr,
+    const struct wlr_box *from_ptr,
+    const struct wlr_box *to_ptr);
 
 /**
  * @param workspace_ptr

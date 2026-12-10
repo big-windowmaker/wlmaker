@@ -131,6 +131,8 @@ struct _wlmtk_workspace_t {
     struct wlr_output_layout *wlr_output_layout_ptr;
     /** The output the workspace is bound to. NULL: Spans all. */
     struct wlr_output         *wlr_output_ptr;
+    /** Where that output was, or the one before. Empty if never bound. */
+    struct wlr_box            output_box;
 };
 
 /** Stores output extents, for sizing fullscreen and maximized surfaces. */
@@ -381,6 +383,55 @@ void wlmtk_workspace_set_wlr_output(
     struct wlr_output *wlr_output_ptr)
 {
     workspace_ptr->wlr_output_ptr = wlr_output_ptr;
+    if (NULL == wlr_output_ptr) return;
+
+    struct wlr_box from = workspace_ptr->output_box;
+    struct wlr_box to;
+    wlr_output_layout_get_box(
+        workspace_ptr->wlr_output_layout_ptr, wlr_output_ptr, &to);
+    if (wlr_box_empty(&to)) return;
+    workspace_ptr->output_box = to;
+
+    for (bs_dllist_node_t *dlnode_ptr = workspace_ptr->windows.head_ptr;
+         NULL != dlnode_ptr;
+         dlnode_ptr = dlnode_ptr->next_ptr) {
+        wlmtk_workspace_shift_window(
+            wlmtk_window_from_dlnode(dlnode_ptr), &from, &to);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+void wlmtk_workspace_shift_window(
+    wlmtk_window_t *window_ptr,
+    const struct wlr_box *from_ptr,
+    const struct wlr_box *to_ptr)
+{
+    wlmtk_workspace_t *workspace_ptr = wlmtk_window_get_workspace(window_ptr);
+    struct wlr_box box = wlmtk_window_get_bounding_box(window_ptr);
+    double center_x = box.x + box.width / 2.0;
+    double center_y = box.y + box.height / 2.0;
+    if (!wlr_box_contains_point(to_ptr, center_x, center_y)) {
+        int x = box.x, y = box.y;
+        if (wlr_box_contains_point(from_ptr, center_x, center_y)) {
+            x += to_ptr->x - from_ptr->x;
+            y += to_ptr->y - from_ptr->y;
+        }
+        x = BS_MAX(
+            to_ptr->x, BS_MIN(x, to_ptr->x + to_ptr->width - box.width));
+        y = BS_MAX(
+            to_ptr->y, BS_MIN(y, to_ptr->y + to_ptr->height - box.height));
+        int element_x, element_y;
+        wlmtk_element_get_position(
+            wlmtk_window_element(window_ptr), &element_x, &element_y);
+        wlmtk_workspace_set_window_position(
+            workspace_ptr, window_ptr,
+            element_x + x - box.x, element_y + y - box.y);
+    }
+    if (wlmtk_window_is_fullscreen(window_ptr) ||
+        wlmtk_window_is_maximized(window_ptr)) {
+        _wlmtk_window_reposition_window(
+            wlmtk_dlnode_from_window(window_ptr), workspace_ptr);
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1779,6 +1830,7 @@ static void test_placement_center(bs_test_t *test_ptr);
 static void test_placement_pointer_output(bs_test_t *test_ptr);
 static void test_multi_output_extents(bs_test_t *test_ptr);
 static void test_multi_output_reposition(bs_test_t *test_ptr);
+static void test_output_windows(bs_test_t *test_ptr);
 static void test_window_position(bs_test_t *test_ptr);
 static void test_reposition(bs_test_t *test_ptr);
 static void test_fullscreen_keeps_activation(bs_test_t *test_ptr);
@@ -1806,6 +1858,7 @@ static const bs_test_case_t _wlmtk_workspace_test_cases[] = {
     { 1, "placement_pointer_output", test_placement_pointer_output },
     { 1, "multi_output_extents", test_multi_output_extents },
     { 1, "multi_output_reposition", test_multi_output_reposition },
+    { 1, "output_windows", test_output_windows },
     { 1, "window_position", test_window_position },
     { 1, "reposition", test_reposition },
     { 1, "fullscreen_keeps_activation", test_fullscreen_keeps_activation },
@@ -2715,6 +2768,63 @@ void test_multi_output_reposition(bs_test_t *test_ptr)
     wlmtk_window_destroy(w1);
     wlmtk_element_destroy(&fe1_ptr->element);
     wlmtk_workspace_destroy(ws_ptr);
+    wlr_output_layout_destroy(wlr_output_layout_ptr);
+    wl_display_destroy(display_ptr);
+}
+
+/* ------------------------------------------------------------------------- */
+/** A workspace bound to another output: Its windows move along, and fit. */
+void test_output_windows(bs_test_t *test_ptr)
+{
+    struct wl_display *display_ptr = wl_display_create();
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, display_ptr);
+    struct wlr_output_layout *wlr_output_layout_ptr =
+        wlr_output_layout_create(display_ptr);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, wlr_output_layout_ptr);
+    struct wlr_output o1 = { .width = 800, .height = 600, .scale = 1 };
+    wlmtk_test_wlr_output_init(&o1);
+    wlr_output_layout_add(wlr_output_layout_ptr, &o1, -800, 0);
+    struct wlr_output o2 = { .width = 300, .height = 250, .scale = 1 };
+    wlmtk_test_wlr_output_init(&o2);
+    wlr_output_layout_add(wlr_output_layout_ptr, &o2, 0, 100);
+
+    wlmtk_workspace_t *ws_ptr = wlmtk_workspace_create(
+        wlr_output_layout_ptr, "t", &_wlmtk_workspace_test_tile_style);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, ws_ptr);
+    wlmtk_workspace_refresh_output_layout(ws_ptr);
+    wlmtk_workspace_set_wlr_output(ws_ptr, &o1);
+
+    wlmtk_fake_element_t *fe_ptr[3];
+    wlmtk_window_t *w[3];
+    for (int i = 0; i < 3; ++i) {
+        fe_ptr[i] = wlmtk_fake_element_create();
+        BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, fe_ptr[i]);
+        wlmtk_fake_element_set_dimensions(fe_ptr[i], 40, 30);
+        w[i] = wlmtk_test_window_create(&fe_ptr[i]->element);
+        BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, w[i]);
+        wlmtk_workspace_map_window(ws_ptr, w[i]);
+    }
+    wlmtk_workspace_set_window_position(ws_ptr, w[0], -790, 20);
+    wlmtk_workspace_set_window_position(ws_ptr, w[1], -100, 500);
+    wlmtk_workspace_set_window_position(ws_ptr, w[2], 50, 110);
+
+    wlmtk_workspace_set_wlr_output(ws_ptr, &o2);
+    // The same place there, the nearest one that fits, and there already.
+    WLMTK_TEST_VERIFY_WLRBOX_EQ(
+        test_ptr, 10, 120, 40, 30, wlmtk_window_get_bounding_box(w[0]));
+    WLMTK_TEST_VERIFY_WLRBOX_EQ(
+        test_ptr, 260, 320, 40, 30, wlmtk_window_get_bounding_box(w[1]));
+    WLMTK_TEST_VERIFY_WLRBOX_EQ(
+        test_ptr, 50, 110, 40, 30, wlmtk_window_get_bounding_box(w[2]));
+
+    for (int i = 0; i < 3; ++i) {
+        wlmtk_workspace_unmap_window(ws_ptr, w[i]);
+        wlmtk_window_destroy(w[i]);
+        wlmtk_element_destroy(&fe_ptr[i]->element);
+    }
+    wlmtk_workspace_destroy(ws_ptr);
+    wlr_output_layout_remove(wlr_output_layout_ptr, &o2);
+    wlr_output_layout_remove(wlr_output_layout_ptr, &o1);
     wlr_output_layout_destroy(wlr_output_layout_ptr);
     wl_display_destroy(display_ptr);
 }

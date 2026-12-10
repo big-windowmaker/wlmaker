@@ -455,6 +455,17 @@ void wlmtk_desktop_set_workspace_output(
 }
 
 /* ------------------------------------------------------------------------- */
+bool wlmtk_desktop_set_workspace_name(
+    wlmtk_desktop_t *desktop_ptr,
+    wlmtk_workspace_t *workspace_ptr,
+    const char *name_ptr)
+{
+    if (!wlmtk_workspace_set_name(workspace_ptr, name_ptr)) return false;
+    wl_signal_emit(&desktop_ptr->events.workspace_changed, workspace_ptr);
+    return true;
+}
+
+/* ------------------------------------------------------------------------- */
 wlmtk_workspace_t *wlmtk_desktop_get_shown_workspace(
     wlmtk_desktop_t *desktop_ptr,
     struct wlr_output *wlr_output_ptr)
@@ -1475,7 +1486,12 @@ void test_output_workspaces(bs_test_t *test_ptr)
         c->wlr_scene_ptr, &c->style, c->wlr_output_layout_ptr);
     BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, d);
 
-    struct wlr_output o1 = {}, o2 = {};
+    struct wlr_output o1 = { .width = 1024, .height = 768, .scale = 1 };
+    wlmtk_test_wlr_output_init(&o1);
+    wlr_output_layout_add_auto(c->wlr_output_layout_ptr, &o1);
+    struct wlr_output o2 = { .width = 640, .height = 480, .scale = 1 };
+    wlmtk_test_wlr_output_init(&o2);
+    wlr_output_layout_add_auto(c->wlr_output_layout_ptr, &o2);
     static const struct wlmtk_tile_style tstyle = {};
     wlmtk_workspace_t *ws[4];
     for (int i = 0; i < 4; ++i) {
@@ -1522,6 +1538,17 @@ void test_output_workspaces(bs_test_t *test_ptr)
     wlmtk_workspace_destroy(ws[1]);
     BS_TEST_VERIFY_EQ(test_ptr, ws[3], wlmtk_desktop_get_current_workspace(d));
 
+    // A new name is signalled.
+    wlmtk_util_test_listener_t l = {};
+    wlmtk_util_connect_test_listener(
+        &wlmtk_desktop_events(d)->workspace_changed, &l);
+    BS_TEST_VERIFY_TRUE(
+        test_ptr, wlmtk_desktop_set_workspace_name(d, ws[3], "new"));
+    BS_TEST_VERIFY_EQ(test_ptr, 1, l.calls);
+    wlmtk_workspace_get_details(ws[3], &name_ptr, &index);
+    BS_TEST_VERIFY_STREQ(test_ptr, "new", name_ptr);
+    wlmtk_util_disconnect_test_listener(&l);
+
     // Back to spanning all outputs: Only the current one is shown.
     wlmtk_desktop_set_workspace_output(d, ws[0], NULL);
     wlmtk_desktop_set_workspace_output(d, ws[2], NULL);
@@ -1531,6 +1558,8 @@ void test_output_workspaces(bs_test_t *test_ptr)
     BS_TEST_VERIFY_FALSE(test_ptr, wlmtk_workspace_shown(ws[2]));
 
     wlmtk_desktop_destroy(d);
+    wlr_output_layout_remove(c->wlr_output_layout_ptr, &o2);
+    wlr_output_layout_remove(c->wlr_output_layout_ptr, &o1);
 }
 
 /* ------------------------------------------------------------------------- */
