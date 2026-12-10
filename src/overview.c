@@ -638,6 +638,19 @@ static struct wlr_box _show_window(
 {
     wlmtk_element_t *element_ptr = wlmtk_window_element(window_ptr);
     struct wlr_box box = wlmtk_window_get_bounding_box(window_ptr);
+    struct wlr_box shown = _to_card(row_ptr, place);
+    struct wlr_box clip = row_ptr->clip;
+    if (NULL != x_ptr) {
+        shown.x = (int)lround(*x_ptr);
+        shown.y = (int)lround(*y_ptr);
+        clip = shown;
+    }
+    // Most columns of a long strip are beside the output: No mirror for these.
+    struct wlr_box visible;
+    if (!wlr_box_intersection(&visible, &shown, &clip)) return visible;
+
+    // The strip has it clipped to the usable area.
+    wlmtk_element_set_clip(element_ptr, NULL);
     wlmaker_mirror_t *mirror_ptr = _mirror(overview_ptr, window_ptr);
     if (NULL == element_ptr->wlr_scene_node_ptr || NULL == mirror_ptr ||
         wlr_box_empty(&box)) return (struct wlr_box){};
@@ -647,13 +660,6 @@ static struct wlr_box _show_window(
     double ky = (double)place.height / box.height;
     int ex, ey;
     wlmtk_element_get_position(element_ptr, &ex, &ey);
-    struct wlr_box shown = _to_card(row_ptr, place);
-    struct wlr_box clip = row_ptr->clip;
-    if (NULL != x_ptr) {
-        shown.x = (int)lround(*x_ptr);
-        shown.y = (int)lround(*y_ptr);
-        clip = shown;
-    }
     double z = (double)shown.width / BS_MAX(1, place.width);
     wlmaker_mirror_update(
         mirror_ptr, element_ptr->wlr_scene_node_ptr,
@@ -676,8 +682,7 @@ static struct wlr_box _show_window(
         }
         overview_ptr->top_mirror_node_ptr = node_ptr;
     }
-    wlr_box_intersection(&shown, &shown, &clip);
-    return shown;
+    return visible;
 }
 
 /* ------------------------------------------------------------------------- */

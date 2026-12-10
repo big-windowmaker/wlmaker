@@ -68,7 +68,7 @@ struct _wlmaker_scroll_t {
     bool                      transferring;
     /** The focus changes by a command, not by the pointer. */
     bool                      commanding;
-    /** The overview shows the windows: They are not clipped. */
+    /** The overview shows the windows, and takes the clip off these. */
     bool                      overview;
 
     /** All windows: @ref scroll_window_t::dlnode. */
@@ -1255,7 +1255,7 @@ void _window_show(
     w->y = y;
 
     if (w->scroll_ptr->overview) {
-        wlmtk_element_set_clip(element_ptr, w->covered ? &nothing : NULL);
+        if (w->covered) wlmtk_element_set_clip(element_ptr, &nothing);
         return;
     }
     if (wlmtk_window_is_fullscreen(window_ptr)) {
