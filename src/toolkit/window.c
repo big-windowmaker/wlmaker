@@ -425,11 +425,6 @@ void wlmtk_window_request_bounding_box(
 {
     if (window_ptr->fullscreen || NULL == window_ptr->workspace_ptr) return;
 
-    // Decorations: the bordered element minus the content, as for maximize.
-    struct wlr_box wbox = wlmtk_element_get_dimensions_box(
-        wlmtk_bordered_element(&window_ptr->bordered));
-    struct wlr_box cbox = wlmtk_element_get_dimensions_box(
-        window_ptr->content_element_ptr);
     // Offset of the bounding box from the element's position (title bar).
     struct wlr_box bbox = wlmtk_window_get_bounding_box(window_ptr);
     int x, y;
@@ -438,9 +433,24 @@ void wlmtk_window_request_bounding_box(
     wlmtk_workspace_set_window_position(
         window_ptr->workspace_ptr, window_ptr,
         box_ptr->x - (bbox.x - x), box_ptr->y - (bbox.y - y));
+    wlmtk_window_request_bounding_size(
+        window_ptr, box_ptr->width, box_ptr->height);
+}
+
+/* ------------------------------------------------------------------------- */
+void wlmtk_window_request_bounding_size(
+    wlmtk_window_t *window_ptr,
+    int width,
+    int height)
+{
+    // Decorations: the bordered element minus the content, as for maximize.
+    struct wlr_box wbox = wlmtk_element_get_dimensions_box(
+        wlmtk_bordered_element(&window_ptr->bordered));
+    struct wlr_box cbox = wlmtk_element_get_dimensions_box(
+        window_ptr->content_element_ptr);
     struct wlr_box content = {
-        .width = BS_MAX(1, box_ptr->width - (wbox.width - cbox.width)),
-        .height = BS_MAX(1, box_ptr->height - (wbox.height - cbox.height)),
+        .width = BS_MAX(1, width - (wbox.width - cbox.width)),
+        .height = BS_MAX(1, height - (wbox.height - cbox.height)),
     };
     wlmtk_window_request_size(window_ptr, &content);
 }

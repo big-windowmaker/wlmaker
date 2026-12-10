@@ -211,6 +211,19 @@ void wlmtk_window_request_bounding_box(
     const struct wlr_box *box_ptr);
 
 /**
+ * Requests a size for the window, as in
+ * @ref wlmtk_window_request_bounding_box, without moving it.
+ *
+ * @param window_ptr
+ * @param width               With the decorations.
+ * @param height              With the decorations.
+ */
+void wlmtk_window_request_bounding_size(
+    wlmtk_window_t *window_ptr,
+    int width,
+    int height);
+
+/**
  * Stores the minimum content size the client asks for (xdg_toplevel
  * min_width/min_height, or the X11 WM_NORMAL_HINTS). 0: No minimum.
  *

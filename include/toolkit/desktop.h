@@ -217,6 +217,16 @@ wlmtk_workspace_t *wlmtk_desktop_get_shown_workspace(
     struct wlr_output *wlr_output_ptr);
 
 /**
+ * @param workspace_ptr
+ * @param next                false for the previous one.
+ *
+ * @return The workspace next to it, among those on the same output, or NULL.
+ */
+wlmtk_workspace_t *wlmtk_desktop_neighbor_workspace(
+    wlmtk_workspace_t *workspace_ptr,
+    bool next);
+
+/**
  * Moves the workspace before another one in the order of workspaces.
  *
  * @param desktop_ptr
@@ -229,13 +239,15 @@ void wlmtk_desktop_move_workspace(
     wlmtk_workspace_t *before_ptr);
 
 /**
- * Destroys the last workspace -- if it's not the only remaining workspace.
- * Like Window Maker: If it is the current workspace, switches to the one
- * before first. Windows on it are moved to the workspace before.
+ * Empties the last workspace, for destroying it. Like Window Maker: If it is
+ * the current workspace, switches to the one before first. Windows on it are
+ * moved to the workspace before.
  *
  * @param desktop_ptr
+ *
+ * @return The workspace, or NULL if it is the only one.
  */
-void wlmtk_desktop_destroy_last_workspace(wlmtk_desktop_t *desktop_ptr);
+wlmtk_workspace_t *wlmtk_desktop_vacate_last_workspace(wlmtk_desktop_t *desktop_ptr);
 
 /**
  * Switches to the next workspace. The ones spanning all outputs wrap around,

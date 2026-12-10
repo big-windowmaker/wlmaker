@@ -102,9 +102,6 @@ static void _wlmtk_desktop_refresh_shown(
     wlmtk_desktop_t *desktop_ptr,
     wlmtk_workspace_t *preferred_ptr);
 static void _wlmtk_desktop_enumerate_workspaces(wlmtk_desktop_t *desktop_ptr);
-static wlmtk_workspace_t *_wlmtk_desktop_neighbor_workspace(
-    wlmtk_workspace_t *workspace_ptr,
-    bool next);
 static void _wlmtk_desktop_switch_to_neighbor_workspace(
     wlmtk_desktop_t *desktop_ptr,
     bool next);
@@ -371,9 +368,9 @@ void wlmtk_desktop_remove_workspace(
     BS_ASSERT(desktop_ptr == wlmtk_workspace_get_desktop(workspace_ptr));
     wlmtk_workspace_t *next_ptr = NULL;
     if (desktop_ptr->current_workspace_ptr == workspace_ptr) {
-        next_ptr = _wlmtk_desktop_neighbor_workspace(workspace_ptr, true);
+        next_ptr = wlmtk_desktop_neighbor_workspace(workspace_ptr, true);
         if (NULL == next_ptr) {
-            next_ptr = _wlmtk_desktop_neighbor_workspace(workspace_ptr, false);
+            next_ptr = wlmtk_desktop_neighbor_workspace(workspace_ptr, false);
         }
     }
 
@@ -474,6 +471,21 @@ wlmtk_workspace_t *wlmtk_desktop_get_shown_workspace(
 }
 
 /* ------------------------------------------------------------------------- */
+wlmtk_workspace_t *wlmtk_desktop_neighbor_workspace(
+    wlmtk_workspace_t *workspace_ptr,
+    bool next)
+{
+    bs_dllist_node_t *dlnode_ptr = wlmtk_dlnode_from_workspace(workspace_ptr);
+    do {
+        dlnode_ptr = next ? dlnode_ptr->next_ptr : dlnode_ptr->prev_ptr;
+    } while (NULL != dlnode_ptr &&
+             wlmtk_workspace_get_wlr_output(
+                 wlmtk_workspace_from_dlnode(dlnode_ptr)) !=
+             wlmtk_workspace_get_wlr_output(workspace_ptr));
+    return wlmtk_workspace_from_dlnode(dlnode_ptr);
+}
+
+/* ------------------------------------------------------------------------- */
 void wlmtk_desktop_move_workspace(
     wlmtk_desktop_t *desktop_ptr,
     wlmtk_workspace_t *workspace_ptr,
@@ -495,19 +507,20 @@ void wlmtk_desktop_move_workspace(
 }
 
 /* ------------------------------------------------------------------------- */
-void wlmtk_desktop_destroy_last_workspace(wlmtk_desktop_t *desktop_ptr)
+wlmtk_workspace_t *wlmtk_desktop_vacate_last_workspace(
+    wlmtk_desktop_t *desktop_ptr)
 {
     wlmtk_workspace_t *ws_ptr = desktop_ptr->current_workspace_ptr;
-    if (NULL == ws_ptr) return;
+    if (NULL == ws_ptr) return NULL;
     wlmtk_workspace_t *next_ws_ptr;
-    while (NULL != (next_ws_ptr = _wlmtk_desktop_neighbor_workspace(
+    while (NULL != (next_ws_ptr = wlmtk_desktop_neighbor_workspace(
                         ws_ptr, true))) {
         ws_ptr = next_ws_ptr;
     }
     // Guard clause: Must have further workspaces.
-    wlmtk_workspace_t *prev_ws_ptr = _wlmtk_desktop_neighbor_workspace(
+    wlmtk_workspace_t *prev_ws_ptr = wlmtk_desktop_neighbor_workspace(
         ws_ptr, false);
-    if (NULL == prev_ws_ptr) return;
+    if (NULL == prev_ws_ptr) return NULL;
 
     // Like Window Maker: On the last workspace, switch to the one before.
     if (ws_ptr == desktop_ptr->current_workspace_ptr) {
@@ -520,12 +533,9 @@ void wlmtk_desktop_destroy_last_workspace(wlmtk_desktop_t *desktop_ptr)
     while (!bs_dllist_empty(windows_ptr)) {
         wlmtk_window_t *window_ptr = wlmtk_window_from_dlnode(
             windows_ptr->head_ptr);
-        wlmtk_workspace_unmap_window(ws_ptr, window_ptr);
-        wlmtk_workspace_map_window(prev_ws_ptr, window_ptr);
+        wlmtk_workspace_transfer_window(window_ptr, prev_ws_ptr);
     }
-
-    wlmtk_desktop_remove_workspace(desktop_ptr, ws_ptr);
-    wlmtk_workspace_destroy(ws_ptr);
+    return ws_ptr;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -548,12 +558,12 @@ wlmtk_workspace_t *wlmtk_desktop_get_workspace_at(
     wlmtk_workspace_t *ws_ptr = desktop_ptr->current_workspace_ptr;
     if (NULL == ws_ptr) return NULL;
     wlmtk_workspace_t *prev_ws_ptr;
-    while (NULL != (prev_ws_ptr = _wlmtk_desktop_neighbor_workspace(
+    while (NULL != (prev_ws_ptr = wlmtk_desktop_neighbor_workspace(
                         ws_ptr, false))) {
         ws_ptr = prev_ws_ptr;
     }
     for (; NULL != ws_ptr && 0 < index; --index) {
-        ws_ptr = _wlmtk_desktop_neighbor_workspace(ws_ptr, true);
+        ws_ptr = wlmtk_desktop_neighbor_workspace(ws_ptr, true);
     }
     return ws_ptr;
 }
@@ -862,7 +872,7 @@ void _wlmtk_desktop_enumerate_workspaces(wlmtk_desktop_t *desktop_ptr)
          NULL != dlnode_ptr;
          dlnode_ptr = dlnode_ptr->next_ptr) {
         wlmtk_workspace_t *ws_ptr = wlmtk_workspace_from_dlnode(dlnode_ptr);
-        wlmtk_workspace_t *prev_ptr = _wlmtk_desktop_neighbor_workspace(
+        wlmtk_workspace_t *prev_ptr = wlmtk_desktop_neighbor_workspace(
             ws_ptr, false);
         int index = 0;
         if (NULL != prev_ptr) {
@@ -874,22 +884,6 @@ void _wlmtk_desktop_enumerate_workspaces(wlmtk_desktop_t *desktop_ptr)
 }
 
 /* ------------------------------------------------------------------------- */
-/** Returns the next (or previous) workspace on the same output, or NULL. */
-wlmtk_workspace_t *_wlmtk_desktop_neighbor_workspace(
-    wlmtk_workspace_t *workspace_ptr,
-    bool next)
-{
-    bs_dllist_node_t *dlnode_ptr = wlmtk_dlnode_from_workspace(workspace_ptr);
-    do {
-        dlnode_ptr = next ? dlnode_ptr->next_ptr : dlnode_ptr->prev_ptr;
-    } while (NULL != dlnode_ptr &&
-             wlmtk_workspace_get_wlr_output(
-                 wlmtk_workspace_from_dlnode(dlnode_ptr)) !=
-             wlmtk_workspace_get_wlr_output(workspace_ptr));
-    return wlmtk_workspace_from_dlnode(dlnode_ptr);
-}
-
-/* ------------------------------------------------------------------------- */
 /** See @ref wlmtk_desktop_switch_to_next_workspace. */
 void _wlmtk_desktop_switch_to_neighbor_workspace(
     wlmtk_desktop_t *desktop_ptr,
@@ -898,13 +892,13 @@ void _wlmtk_desktop_switch_to_neighbor_workspace(
     wlmtk_workspace_t *from_ptr = desktop_ptr->current_workspace_ptr;
     if (NULL == from_ptr) return;
 
-    wlmtk_workspace_t *ws_ptr = _wlmtk_desktop_neighbor_workspace(
+    wlmtk_workspace_t *ws_ptr = wlmtk_desktop_neighbor_workspace(
         from_ptr, next);
     if (NULL == ws_ptr) {
         if (NULL != wlmtk_workspace_get_wlr_output(from_ptr)) return;
         ws_ptr = from_ptr;
         wlmtk_workspace_t *w_ptr;
-        while (NULL != (w_ptr = _wlmtk_desktop_neighbor_workspace(
+        while (NULL != (w_ptr = wlmtk_desktop_neighbor_workspace(
                             ws_ptr, !next))) {
             ws_ptr = w_ptr;
         }
@@ -1131,6 +1125,16 @@ static const bs_test_case_t _wlmtk_desktop_test_cases[] = {
     BS_TEST_CASE_SENTINEL()
 };
 
+/** Destroys the last workspace, as the workspace manager does. */
+static void _destroy_last(wlmtk_desktop_t *desktop_ptr)
+{
+    wlmtk_workspace_t *ws_ptr = wlmtk_desktop_vacate_last_workspace(
+        desktop_ptr);
+    if (NULL == ws_ptr) return;
+    wlmtk_desktop_remove_workspace(desktop_ptr, ws_ptr);
+    wlmtk_workspace_destroy(ws_ptr);
+}
+
 /** Context for desktop unit tests. */
 struct _wlmtk_desktop_test_context {
     /** The wlr scene. */
@@ -1276,7 +1280,7 @@ static void test_destroy_current_last(
     BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, w_ptr);
     wlmtk_workspace_map_window(ws2_ptr, w_ptr);
 
-    wlmtk_desktop_destroy_last_workspace(desktop_ptr);
+    _destroy_last(desktop_ptr);
     BS_TEST_VERIFY_EQ(test_ptr, 1, bs_dllist_size(&desktop_ptr->workspaces));
     BS_TEST_VERIFY_EQ(
         test_ptr, ws1_ptr, wlmtk_desktop_get_current_workspace(desktop_ptr));
@@ -1357,7 +1361,7 @@ void test_workspaces(bs_test_t *test_ptr)
     wlmtk_util_connect_test_listener(
         &wlmtk_desktop_events(desktop_ptr)->workspace_changed, &l);
     // Empty? A no-op.
-    wlmtk_desktop_destroy_last_workspace(desktop_ptr);
+    _destroy_last(desktop_ptr);
 
     static const struct wlmtk_tile_style tstyle = {};
     wlmtk_workspace_t *ws1_ptr = wlmtk_workspace_create(
@@ -1376,7 +1380,7 @@ void test_workspaces(bs_test_t *test_ptr)
     BS_TEST_VERIFY_EQ(test_ptr, 1, l.calls);
     wlmtk_util_clear_test_listener(&l);
     // Will not destroy the last workspace.
-    wlmtk_desktop_destroy_last_workspace(desktop_ptr);
+    _destroy_last(desktop_ptr);
     BS_TEST_VERIFY_EQ(test_ptr, 1, bs_dllist_size(&desktop_ptr->workspaces));
     BS_TEST_VERIFY_EQ(test_ptr, 0, l.calls);
 
@@ -1433,7 +1437,7 @@ void test_workspaces(bs_test_t *test_ptr)
         test_ptr,
         wlmtk_workspace_fullscreen_element(ws2_ptr)->visible);
     // Again: not destroying the workspace.
-    wlmtk_desktop_destroy_last_workspace(desktop_ptr);
+    _destroy_last(desktop_ptr);
     BS_TEST_VERIFY_EQ(test_ptr, 1, bs_dllist_size(&desktop_ptr->workspaces));
     BS_TEST_VERIFY_EQ(test_ptr, 0, l.calls);
 
@@ -1442,7 +1446,7 @@ void test_workspaces(bs_test_t *test_ptr)
     BS_TEST_VERIFY_EQ(test_ptr, 1, l.calls);
     wlmtk_util_clear_test_listener(&l);
     BS_TEST_VERIFY_EQ(test_ptr, 2, bs_dllist_size(&desktop_ptr->workspaces));
-    wlmtk_desktop_destroy_last_workspace(desktop_ptr);
+    _destroy_last(desktop_ptr);
     BS_TEST_VERIFY_EQ(test_ptr, 1, bs_dllist_size(&desktop_ptr->workspaces));
     BS_TEST_VERIFY_EQ(test_ptr, 1, l.calls);
     wlmtk_util_clear_test_listener(&l);

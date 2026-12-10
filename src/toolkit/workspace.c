@@ -252,6 +252,12 @@ static const int _wlmtk_workspace_placement_step = 24;
 
 static wlmtk_window_t *_wlmtk_workspace_topmost_visible_window(
     wlmtk_workspace_t *workspace_ptr);
+static bool _wlmtk_workspace_release_window(
+    wlmtk_workspace_t *workspace_ptr,
+    wlmtk_window_t *window_ptr);
+static void _wlmtk_workspace_remove_window(
+    wlmtk_workspace_t *workspace_ptr,
+    wlmtk_window_t *window_ptr);
 static void _wlmtk_workspace_refocus_moved_window(
     wlmtk_workspace_t *workspace_ptr,
     wlmtk_container_t *container_ptr,
@@ -612,34 +618,12 @@ void wlmtk_workspace_map_window_with_hint(
 void wlmtk_workspace_unmap_window(wlmtk_workspace_t *workspace_ptr,
                                    wlmtk_window_t *window_ptr)
 {
-    bool need_activation = false;
-
     BS_ASSERT(workspace_ptr == wlmtk_window_get_workspace(window_ptr));
 
-    if (workspace_ptr->grabbed_window_ptr == window_ptr) {
-        wlmtk_fsm_event(&workspace_ptr->fsm, PFSME_RESET, NULL);
-        BS_ASSERT(NULL == workspace_ptr->grabbed_window_ptr);
-    }
-
-    if (workspace_ptr->activated_window_ptr == window_ptr) {
-        wlmtk_workspace_activate_window(workspace_ptr, NULL);
-        need_activation = true;
-    }
-    if (workspace_ptr->formerly_activated_window_ptr == window_ptr) {
-        workspace_ptr->formerly_activated_window_ptr = NULL;
-        need_activation = true;
-    }
-
+    bool need_activation = _wlmtk_workspace_release_window(
+        workspace_ptr, window_ptr);
     wlmtk_element_set_visible(wlmtk_window_element(window_ptr), false);
-
-    // A fullscreen window is in the window container while another window
-    // is activated (see @ref _wlmtk_workspace_stack_fullscreen_for).
-    wlmtk_container_remove_element(
-        wlmtk_window_element(window_ptr)->parent_container_ptr,
-        wlmtk_window_element(window_ptr));
-    bs_dllist_remove(&workspace_ptr->windows,
-                     wlmtk_dlnode_from_window(window_ptr));
-    wlmtk_window_set_workspace(window_ptr, NULL);
+    _wlmtk_workspace_remove_window(workspace_ptr, window_ptr);
     if (NULL != workspace_ptr->desktop_ptr) {
         wl_signal_emit(
             &wlmtk_desktop_events(workspace_ptr->desktop_ptr)->window_unmapped,
@@ -652,6 +636,37 @@ void wlmtk_workspace_unmap_window(wlmtk_workspace_t *workspace_ptr,
         // FIXME: What about raising?
         wlmtk_workspace_activate_window(
             workspace_ptr, _wlmtk_workspace_topmost_visible_window(workspace_ptr));
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+void wlmtk_workspace_transfer_window(
+    wlmtk_window_t *window_ptr,
+    wlmtk_workspace_t *to_ptr)
+{
+    wlmtk_workspace_t *from_ptr = wlmtk_window_get_workspace(window_ptr);
+    if (from_ptr == to_ptr) return;
+
+    bool need_activation = _wlmtk_workspace_release_window(
+        from_ptr, window_ptr);
+    _wlmtk_workspace_remove_window(from_ptr, window_ptr);
+
+    wlmtk_container_add_element(
+        &to_ptr->window_container, wlmtk_window_element(window_ptr));
+    bs_dllist_push_front(
+        &to_ptr->windows, wlmtk_dlnode_from_window(window_ptr));
+    wlmtk_window_set_workspace(window_ptr, to_ptr);
+    if (!wlmtk_window_is_minimized(window_ptr)) {
+        if (to_ptr->enabled) {
+            wlmtk_workspace_activate_window(to_ptr, window_ptr);
+        } else {
+            to_ptr->formerly_activated_window_ptr = window_ptr;
+        }
+    }
+
+    if (need_activation) {
+        wlmtk_workspace_activate_window(
+            from_ptr, _wlmtk_workspace_topmost_visible_window(from_ptr));
     }
 }
 
@@ -960,6 +975,50 @@ wlmtk_window_t *_wlmtk_workspace_topmost_visible_window(
         }
     }
     return NULL;
+}
+
+/* ------------------------------------------------------------------------- */
+/**
+ * Ends what the workspace does with the window: Move or resize, activation.
+ *
+ * @return Whether another window should be activated instead.
+ */
+bool _wlmtk_workspace_release_window(
+    wlmtk_workspace_t *workspace_ptr,
+    wlmtk_window_t *window_ptr)
+{
+    bool need_activation = false;
+
+    if (workspace_ptr->grabbed_window_ptr == window_ptr) {
+        wlmtk_fsm_event(&workspace_ptr->fsm, PFSME_RESET, NULL);
+        BS_ASSERT(NULL == workspace_ptr->grabbed_window_ptr);
+    }
+
+    if (workspace_ptr->activated_window_ptr == window_ptr) {
+        wlmtk_workspace_activate_window(workspace_ptr, NULL);
+        need_activation = true;
+    }
+    if (workspace_ptr->formerly_activated_window_ptr == window_ptr) {
+        workspace_ptr->formerly_activated_window_ptr = NULL;
+        need_activation = true;
+    }
+    return need_activation;
+}
+
+/* ------------------------------------------------------------------------- */
+/** Takes the window out of the workspace's container and list. */
+void _wlmtk_workspace_remove_window(
+    wlmtk_workspace_t *workspace_ptr,
+    wlmtk_window_t *window_ptr)
+{
+    // A fullscreen window is in the window container while another window
+    // is activated (see @ref _wlmtk_workspace_stack_fullscreen_for).
+    wlmtk_container_remove_element(
+        wlmtk_window_element(window_ptr)->parent_container_ptr,
+        wlmtk_window_element(window_ptr));
+    bs_dllist_remove(&workspace_ptr->windows,
+                     wlmtk_dlnode_from_window(window_ptr));
+    wlmtk_window_set_workspace(window_ptr, NULL);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1708,6 +1767,7 @@ void _wlmtk_workspace_output_extents_destroy(bs_avltree_node_t *node_ptr)
 
 static void test_create_destroy(bs_test_t *test_ptr);
 static void test_map_unmap(bs_test_t *test_ptr);
+static void test_transfer(bs_test_t *test_ptr);
 static void test_move(bs_test_t *test_ptr);
 static void test_unmap_during_move(bs_test_t *test_ptr);
 static void test_resize(bs_test_t *test_ptr);
@@ -1734,6 +1794,7 @@ static void _wlmtk_workspace_test_unmap_and_destroy_window(
 static const bs_test_case_t _wlmtk_workspace_test_cases[] = {
     { 1, "create_destroy", test_create_destroy },
     { 1, "map_unmap", test_map_unmap },
+    { 1, "transfer", test_transfer },
     { 1, "move", test_move },
     { 1, "unmap_during_move", test_unmap_during_move },
     { 1, "resize", test_resize },
@@ -1951,6 +2012,54 @@ void test_map_unmap(bs_test_t *test_ptr)
     wlmtk_desktop_destroy(desktop_ptr);
     wl_display_destroy(wl_display_ptr);
     wlr_scene_node_destroy(&wlr_scene_ptr->tree.node);
+}
+
+/* ------------------------------------------------------------------------- */
+/** Transfers windows: They stay mapped, and keep their states. */
+void test_transfer(bs_test_t *test_ptr)
+{
+    struct _wlmtk_workspace_test_context *c_ptr = bs_test_context(test_ptr);
+    wlmtk_workspace_t *from_ptr = c_ptr->workspace_ptr;
+    wlmtk_workspace_t *to_ptr = wlmtk_workspace_create(
+        c_ptr->wlr_output_layout_ptr, "to", &_wlmtk_workspace_test_tile_style);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, to_ptr);
+    wlmtk_workspace_enable(from_ptr, true);
+
+    wlmtk_window_t *w1 = wlmtk_test_window_create(NULL);
+    wlmtk_window_t *w2 = wlmtk_test_window_create(NULL);
+    wlmtk_workspace_map_window(from_ptr, w1);
+    wlmtk_workspace_map_window(from_ptr, w2);
+    BS_TEST_VERIFY_EQ(
+        test_ptr, w2, wlmtk_workspace_get_activated_window(from_ptr));
+
+    wlmtk_workspace_set_window_position(from_ptr, w2, 7, 8);
+    wlmtk_workspace_transfer_window(w2, to_ptr);
+    BS_TEST_VERIFY_EQ(test_ptr, to_ptr, wlmtk_window_get_workspace(w2));
+    BS_TEST_VERIFY_TRUE(test_ptr, wlmtk_window_element(w2)->visible);
+    BS_TEST_VERIFY_EQ(test_ptr, 7, wlmtk_window_element(w2)->x);
+    BS_TEST_VERIFY_EQ(test_ptr, 8, wlmtk_window_element(w2)->y);
+    BS_TEST_VERIFY_EQ(test_ptr, 1, bs_dllist_size(&from_ptr->windows));
+    BS_TEST_VERIFY_EQ(test_ptr, 1, bs_dllist_size(&to_ptr->windows));
+
+    // The workspace left behind activates what remains there. The other one
+    // activates the window once it is enabled.
+    BS_TEST_VERIFY_EQ(
+        test_ptr, w1, wlmtk_workspace_get_activated_window(from_ptr));
+    BS_TEST_VERIFY_FALSE(test_ptr, wlmtk_window_is_activated(w2));
+    wlmtk_workspace_enable(from_ptr, false);
+    wlmtk_workspace_enable(to_ptr, true);
+    BS_TEST_VERIFY_EQ(
+        test_ptr, w2, wlmtk_workspace_get_activated_window(to_ptr));
+
+    // Minimized: Stays so.
+    wlmtk_workspace_minimize_window(to_ptr, w2);
+    BS_TEST_VERIFY_TRUE(test_ptr, wlmtk_window_is_minimized(w2));
+    wlmtk_workspace_transfer_window(w2, from_ptr);
+    BS_TEST_VERIFY_TRUE(test_ptr, wlmtk_window_is_minimized(w2));
+    BS_TEST_VERIFY_FALSE(test_ptr, wlmtk_window_element(w2)->visible);
+    BS_TEST_VERIFY_EQ(test_ptr, 0, bs_dllist_size(&to_ptr->windows));
+
+    wlmtk_workspace_destroy(to_ptr);
 }
 
 /* ------------------------------------------------------------------------- */

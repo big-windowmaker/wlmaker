@@ -236,6 +236,18 @@ void wlmtk_workspace_unmap_window(wlmtk_workspace_t *workspace_ptr,
                                    wlmtk_window_t *window_ptr);
 
 /**
+ * Moves a mapped window to another workspace of the desktop. It stays mapped,
+ * with its position and states (minimized, fullscreen), and gets the focus
+ * once that workspace is the current one.
+ *
+ * @param window_ptr
+ * @param to_ptr
+ */
+void wlmtk_workspace_transfer_window(
+    wlmtk_window_t *window_ptr,
+    wlmtk_workspace_t *to_ptr);
+
+/**
  * Sets the window's position.
  *
  * @param workspace_ptr

@@ -81,7 +81,31 @@ bool wlm_workspace_manager_add_workspace(
     const char *name_ptr);
 
 /**
- * Destroys the last workspace. Unless it is active.
+ * Adds a workspace, as @ref wlm_workspace_manager_add_workspace.
+ *
+ * @param workspace_manager_ptr
+ * @param name_ptr
+ *
+ * @return The workspace, or NULL on error.
+ */
+wlmtk_workspace_t *wlm_workspace_manager_create_workspace(
+    struct wlm_workspace_manager *workspace_manager_ptr,
+    const char *name_ptr);
+
+/**
+ * Removes a workspace from the desktop and destroys it. It must not have any
+ * windows.
+ *
+ * @param workspace_manager_ptr
+ * @param wlmtk_workspace_ptr
+ */
+void wlm_workspace_manager_remove_workspace(
+    struct wlm_workspace_manager *workspace_manager_ptr,
+    wlmtk_workspace_t *wlmtk_workspace_ptr);
+
+/**
+ * Destroys the last workspace, if it is not the only one. Windows on it move
+ * to the workspace before.
  *
  * @param workspace_manager_ptr
  *

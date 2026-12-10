@@ -53,6 +53,8 @@ struct wlm_workspace_manager {
     bs_dllist_t               clients;
     /** Workspaces, through @ref _wlm_wsmgr_workspace::dlnode. */
     bs_dllist_t               workspaces;
+    /** Counter for @ref _wlm_wsmgr_workspace::id_ptr. */
+    size_t                    last_id;
     /** Tracks all outputs, so they can be reported to clients. */
     wlmtk_output_tracker_t    *output_tracker_ptr;
 
@@ -70,7 +72,7 @@ struct _wlm_wsmgr_workspace {
     bs_dllist_node_t          dlnode;
     /** The actual @ref wlmtk_workspace_t connected here. */
     wlmtk_workspace_t         *wlmtk_workspace_ptr;
-    /** ID of the workspace. We use 'workspaceNN' for NN in [1, 99]. */
+    /** ID of the workspace: 'workspaceNN', never used twice in a session. */
     char                      *id_ptr;
     /**
      * List of workspace handles across the connected clients. Linked through
@@ -385,17 +387,26 @@ bool wlm_workspace_manager_add_workspace(
     struct wlm_workspace_manager *workspace_manager_ptr,
     const char *name_ptr)
 {
+    return NULL != wlm_workspace_manager_create_workspace(
+        workspace_manager_ptr, name_ptr);
+}
+
+/* ------------------------------------------------------------------------- */
+wlmtk_workspace_t *wlm_workspace_manager_create_workspace(
+    struct wlm_workspace_manager *workspace_manager_ptr,
+    const char *name_ptr)
+{
     if (_wlm_wsmgr_max_workspaces <=
         bs_dllist_size(&workspace_manager_ptr->workspaces)) {
         bs_log(BS_WARNING, "Already 99 workspaces registered.");
-        return false;
+        return NULL;
     }
 
     struct _wlm_wsmgr_workspace *workspace_ptr = _wlm_wsmgr_workspace_create(
         workspace_manager_ptr->wlr_output_layout_ptr,
         name_ptr,
-        bs_dllist_size(&workspace_manager_ptr->workspaces) + 1);
-    if (NULL == workspace_ptr) return false;
+        ++workspace_manager_ptr->last_id);
+    if (NULL == workspace_ptr) return NULL;
 
     wlmtk_desktop_add_workspace(
         workspace_manager_ptr->desktop_ptr,
@@ -419,31 +430,40 @@ bool wlm_workspace_manager_add_workspace(
         &workspace_manager_ptr->clients,
         _wlm_wsmgr_client_dlnode_done,
         NULL);
-    return true;
+    return workspace_ptr->wlmtk_workspace_ptr;
+}
+
+/* ------------------------------------------------------------------------- */
+void wlm_workspace_manager_remove_workspace(
+    struct wlm_workspace_manager *workspace_manager_ptr,
+    wlmtk_workspace_t *wlmtk_workspace_ptr)
+{
+    for (bs_dllist_node_t *dlnode_ptr =
+             workspace_manager_ptr->workspaces.head_ptr;
+         NULL != dlnode_ptr;
+         dlnode_ptr = dlnode_ptr->next_ptr) {
+        struct _wlm_wsmgr_workspace *workspace_ptr = BS_CONTAINER_OF(
+            dlnode_ptr, struct _wlm_wsmgr_workspace, dlnode);
+        if (workspace_ptr->wlmtk_workspace_ptr != wlmtk_workspace_ptr) continue;
+
+        bs_dllist_remove(&workspace_manager_ptr->workspaces, dlnode_ptr);
+        _wlm_wsmgr_workspace_destroy(workspace_ptr);
+        bs_dllist_for_each(
+            &workspace_manager_ptr->clients,
+            _wlm_wsmgr_client_dlnode_done,
+            NULL);
+        return;
+    }
 }
 
 /* ------------------------------------------------------------------------- */
 bool wlm_workspace_manager_destroy_last_workspace(
     struct wlm_workspace_manager *workspace_manager_ptr)
 {
-    struct _wlm_wsmgr_workspace *workspace_ptr = BS_CONTAINER_OF(
-        workspace_manager_ptr->workspaces.tail_ptr,
-        struct _wlm_wsmgr_workspace,
-        dlnode);
-    wlmtk_workspace_t *curr_ws_ptr = wlmtk_desktop_get_current_workspace(
+    wlmtk_workspace_t *ws_ptr = wlmtk_desktop_vacate_last_workspace(
         workspace_manager_ptr->desktop_ptr);
-    if (NULL == workspace_ptr ||
-        workspace_ptr->wlmtk_workspace_ptr == curr_ws_ptr) return false;
-
-    bs_dllist_node_t *dlnode_ptr = bs_dllist_pop_back(
-        &workspace_manager_ptr->workspaces);
-    BS_ASSERT(dlnode_ptr == &workspace_ptr->dlnode);
-    _wlm_wsmgr_workspace_destroy(workspace_ptr);
-
-    bs_dllist_for_each(
-        &workspace_manager_ptr->clients,
-        _wlm_wsmgr_client_dlnode_done,
-        NULL);
+    if (NULL == ws_ptr) return false;
+    wlm_workspace_manager_remove_workspace(workspace_manager_ptr, ws_ptr);
     return true;
 }
 

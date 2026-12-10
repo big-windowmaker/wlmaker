@@ -1903,8 +1903,7 @@ static void _apply_rules(wlmaker_zones_t *zones_ptr, zones_window_t *w)
             zones_ptr->server_ptr->desktop_ptr, (size_t)(r->workspace - 1));
         wlmtk_workspace_t *cur_ptr = wlmtk_window_get_workspace(window_ptr);
         if (NULL != ws_ptr && NULL != cur_ptr && ws_ptr != cur_ptr) {
-            wlmtk_workspace_unmap_window(cur_ptr, window_ptr);
-            wlmtk_workspace_map_window(ws_ptr, window_ptr);
+            wlmtk_workspace_transfer_window(window_ptr, ws_ptr);
         }
     }
     struct wlr_output *o = wlmtk_window_get_wlr_output(window_ptr);

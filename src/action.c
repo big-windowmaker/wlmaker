@@ -51,6 +51,7 @@
 #include "zones.h"
 #include "util/subprocess_monitor.h"
 #include "toolkit/toolkit.h"
+#include "workspace_manager.h"
 
 /* == Declarations ========================================================= */
 
@@ -327,20 +328,13 @@ void wlmaker_action_execute(wlmaker_server_t *server_ptr,
         // Window Maker's "Workspace %i".
         snprintf(name, sizeof(name), wlmaker_i18n("Workspace %zu"),
                  workspaces + 1);
-        workspace_ptr = wlmtk_workspace_create(
-            server_ptr->wlr_output_layout_ptr,
-            name,
-            &server_ptr->style_ptr->tile);
-        if (NULL != workspace_ptr) {
-            wlmtk_desktop_add_workspace(server_ptr->desktop_ptr, workspace_ptr);
-        }
+        wlm_workspace_manager_add_workspace(
+            server_ptr->workspace_manager_ptr, name);
         break;
 
     case WLMAKER_ACTION_WORKSPACE_DESTROY_LAST:
-        // TODO(kaeser@gubbe.ch): This leaks the corresponding background. The
-        // workspace dtor will remove the associated element via the
-        // panel dtor, but it remains in @ref wlmaker_server_t::backgrounds.
-        wlmtk_desktop_destroy_last_workspace(server_ptr->desktop_ptr);
+        wlm_workspace_manager_destroy_last_workspace(
+            server_ptr->workspace_manager_ptr);
         break;
 
     case WLMAKER_ACTION_WORKSPACE_SWITCH_TO:
@@ -462,12 +456,11 @@ void wlmaker_action_execute(wlmaker_server_t *server_ptr,
         workspace_ptr = wlmtk_desktop_get_current_workspace(
             server_ptr->desktop_ptr);
         window_ptr = wlmtk_workspace_get_activated_window(workspace_ptr);
-        next_workspace_ptr = wlmtk_workspace_from_dlnode(
-            wlmtk_dlnode_from_workspace(workspace_ptr)->next_ptr);
+        next_workspace_ptr = wlmtk_desktop_neighbor_workspace(
+            workspace_ptr, true);
         if (NULL != window_ptr &&
             NULL != next_workspace_ptr) {
-            wlmtk_workspace_unmap_window(workspace_ptr, window_ptr);
-            wlmtk_workspace_map_window(next_workspace_ptr, window_ptr);
+            wlmtk_workspace_transfer_window(window_ptr, next_workspace_ptr);
         }
         break;
 
@@ -475,12 +468,11 @@ void wlmaker_action_execute(wlmaker_server_t *server_ptr,
         workspace_ptr = wlmtk_desktop_get_current_workspace(
             server_ptr->desktop_ptr);
         window_ptr = wlmtk_workspace_get_activated_window(workspace_ptr);
-        next_workspace_ptr = wlmtk_workspace_from_dlnode(
-            wlmtk_dlnode_from_workspace(workspace_ptr)->prev_ptr);
+        next_workspace_ptr = wlmtk_desktop_neighbor_workspace(
+            workspace_ptr, false);
         if (NULL != window_ptr &&
             NULL != next_workspace_ptr) {
-            wlmtk_workspace_unmap_window(workspace_ptr, window_ptr);
-            wlmtk_workspace_map_window(next_workspace_ptr, window_ptr);
+            wlmtk_workspace_transfer_window(window_ptr, next_workspace_ptr);
         }
         break;
 
@@ -496,8 +488,7 @@ void wlmaker_action_execute(wlmaker_server_t *server_ptr,
         if (NULL != window_ptr &&
             NULL != next_workspace_ptr &&
             workspace_ptr != next_workspace_ptr) {
-            wlmtk_workspace_unmap_window(workspace_ptr, window_ptr);
-            wlmtk_workspace_map_window(next_workspace_ptr, window_ptr);
+            wlmtk_workspace_transfer_window(window_ptr, next_workspace_ptr);
         }
         break;
 
