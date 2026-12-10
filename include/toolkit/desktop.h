@@ -374,6 +374,18 @@ void wlmtk_desktop_lock_unreference(
     wlmtk_desktop_t *desktop_ptr,
     wlmtk_element_t *element_ptr);
 
+/**
+ * Shows the element in place of the windows of all workspaces, above the
+ * bottom layer and below the top layer. The windows stay mapped, but are not
+ * drawn and take no pointer.
+ *
+ * @param desktop_ptr
+ * @param element_ptr         NULL: The windows again.
+ */
+void wlmtk_desktop_set_overview(
+    wlmtk_desktop_t *desktop_ptr,
+    wlmtk_element_t *element_ptr);
+
 /** @returns pointer to the desktop's @ref wlmtk_element_t. (Temporary) */
 wlmtk_element_t *wlmtk_desktop_element(wlmtk_desktop_t *desktop_ptr);
 

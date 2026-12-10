@@ -80,6 +80,8 @@ struct _wlmtk_desktop_t {
     wlmtk_container_t         workspace_window_container;
     /** Holds the fullscreen elements of each workspace. */
     wlmtk_container_t         workspace_fullscreen_container;
+    /** See @ref wlmtk_desktop_set_overview. NULL if none. */
+    wlmtk_element_t           *overview_element_ptr;
 
     /** Listener for wlr_output_layout::events.change. */
     struct wl_listener        output_layout_change_listener;
@@ -732,6 +734,31 @@ bool wlmtk_desktop_get_focus_follows_pointer(wlmtk_desktop_t *desktop_ptr)
 }
 
 /* ------------------------------------------------------------------------- */
+void wlmtk_desktop_set_overview(
+    wlmtk_desktop_t *desktop_ptr,
+    wlmtk_element_t *element_ptr)
+{
+    if (desktop_ptr->overview_element_ptr == element_ptr) return;
+    if (NULL != desktop_ptr->overview_element_ptr) {
+        wlmtk_container_remove_element(
+            &desktop_ptr->container, desktop_ptr->overview_element_ptr);
+    }
+    desktop_ptr->overview_element_ptr = element_ptr;
+    if (NULL != element_ptr) {
+        wlmtk_container_add_element_atop(
+            &desktop_ptr->container,
+            &desktop_ptr->workspace_window_container.super_element,
+            element_ptr);
+    }
+    wlmtk_element_set_visible(
+        &desktop_ptr->workspace_window_container.super_element,
+        NULL == element_ptr);
+    wlmtk_element_set_visible(
+        &desktop_ptr->workspace_fullscreen_container.super_element,
+        NULL == element_ptr);
+}
+
+/* ------------------------------------------------------------------------- */
 wlmtk_element_t *wlmtk_desktop_element(wlmtk_desktop_t *desktop_ptr)
 {
     return &desktop_ptr->container.super_element;
@@ -1118,6 +1145,7 @@ bool _wlmtk_desktop_workspace_set_style(
 
 static void test_create_destroy(bs_test_t *test_ptr);
 static void test_stacking(bs_test_t *test_ptr);
+static void test_overview(bs_test_t *test_ptr);
 static void test_workspaces(bs_test_t *test_ptr);
 static void test_output_workspaces(bs_test_t *test_ptr);
 static void test_layout(bs_test_t *test_ptr);
@@ -1128,6 +1156,7 @@ static void test_focus_follows_pointer(bs_test_t *test_ptr);
 static const bs_test_case_t _wlmtk_desktop_test_cases[] = {
     { 1, "create_destroy", test_create_destroy },
     { 1, "stacking", test_stacking },
+    { 1, "overview", test_overview },
     { 1, "workspaces", test_workspaces },
     { 1, "output_workspaces", test_output_workspaces },
     { 1, "layout", test_layout },
@@ -1262,6 +1291,40 @@ void test_stacking(bs_test_t *test_ptr)
 
     wlmtk_desktop_destroy(d);
     wl_display_destroy(wl_display_ptr);
+}
+
+/* ------------------------------------------------------------------------- */
+/** The overview takes the place of the windows, below the top layer. */
+void test_overview(bs_test_t *test_ptr)
+{
+    struct _wlmtk_desktop_test_context *c = bs_test_context(test_ptr);
+    wlmtk_desktop_t *d = wlmtk_desktop_create(
+        c->wlr_scene_ptr, &c->style, c->wlr_output_layout_ptr);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, d);
+    wlmtk_fake_element_t *fe_ptr = wlmtk_fake_element_create();
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, fe_ptr);
+    wlmtk_element_t *windows_ptr = &d->workspace_window_container.super_element;
+    wlmtk_element_t *fullscreen_ptr =
+        &d->workspace_fullscreen_container.super_element;
+
+    wlmtk_desktop_set_overview(d, &fe_ptr->element);
+    wlmtk_container_t *dc = &d->container;
+    int overview = _stack_pos(dc, &fe_ptr->element);
+    BS_TEST_VERIFY_TRUE(test_ptr, overview < _stack_pos(dc, windows_ptr));
+    BS_TEST_VERIFY_TRUE(
+        test_ptr,
+        _stack_pos(dc, wlmtk_layer_element(
+                       d->layer_ptrs[WLMTK_DESKTOP_LAYER_TOP])) < overview);
+    BS_TEST_VERIFY_FALSE(test_ptr, windows_ptr->visible);
+    BS_TEST_VERIFY_FALSE(test_ptr, fullscreen_ptr->visible);
+
+    wlmtk_desktop_set_overview(d, NULL);
+    BS_TEST_VERIFY_EQ(test_ptr, NULL, fe_ptr->element.parent_container_ptr);
+    BS_TEST_VERIFY_TRUE(test_ptr, windows_ptr->visible);
+    BS_TEST_VERIFY_TRUE(test_ptr, fullscreen_ptr->visible);
+
+    wlmtk_element_destroy(&fe_ptr->element);
+    wlmtk_desktop_destroy(d);
 }
 
 /* ------------------------------------------------------------------------- */
