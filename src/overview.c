@@ -1011,6 +1011,13 @@ void _update(void *data_ptr)
         return;
     }
 
+    // Each change to an enabled node updates the whole scene. When all mirrors
+    // are new or move, that is done once, as the overview is enabled again.
+    bool all = moving || 0 == overview_ptr->shown_size;
+    if (all) {
+        wlr_scene_node_set_enabled(&overview_ptr->tree_ptr->node, false);
+    }
+
     overview_ptr->rows = 0;
     overview_ptr->hits = 0;
     overview_ptr->wallpapers = 0;
@@ -1033,6 +1040,9 @@ void _update(void *data_ptr)
     _rects_end(&overview_ptr->frames);
     _rects_end(&overview_ptr->marks);
     _sweep(overview_ptr, false);
+    if (all) {
+        wlr_scene_node_set_enabled(&overview_ptr->tree_ptr->node, true);
+    }
 
     if (0 != overview_ptr->start_nsec) {
         wl_list_for_each(
@@ -1102,6 +1112,8 @@ void _hide(wlmaker_overview_t *overview_ptr)
         free(output_ptr);
     }
 
+    // Disabled first: Updates the scene once, not for each mirror.
+    wlr_scene_node_set_enabled(&overview_ptr->tree_ptr->node, false);
     _sweep(overview_ptr, true);
     for (size_t i = 0; i < overview_ptr->wallpapers_allocated; ++i) {
         wlmaker_mirror_destroy(overview_ptr->wallpapers_ptr[i]);
