@@ -203,6 +203,9 @@ bool wlmtk_menu_item_set_text(
     wlmtk_menu_item_t *menu_item_ptr,
     const char *text_ptr);
 
+/** @return The text of the menu item, or NULL if it has none. */
+const char *wlmtk_menu_item_get_text(const wlmtk_menu_item_t *menu_item_ptr);
+
 /**
  * Sets whether the menu item is enabled or disabled.
  *

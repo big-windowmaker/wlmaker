@@ -24,6 +24,7 @@
 #include <libbase/libbase.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <string.h>
 #include <wayland-server-core.h>
 
 #include "action.h"
@@ -91,6 +92,17 @@ typedef struct {
 
 } wlmaker_tl_menu_ws_item_t;
 
+/** Walks the submenu items alongside the desktop's workspaces. */
+typedef struct {
+    /** The item to compare with the next workspace. */
+    bs_dllist_node_t          *dlnode_ptr;
+    /** Whether each item so far is for its workspace, with its name. */
+    bool                      match;
+} wlmaker_tl_menu_ws_match_t;
+
+static void _wlmaker_tl_menu_workspace_iterator_match_item(
+    bs_dllist_node_t *dlnode_ptr,
+    void *ud_ptr);
 static void _wlmaker_tl_menu_workspace_iterator_create_item(
     bs_dllist_node_t *dlnode_ptr,
     void *ud_ptr);
@@ -298,21 +310,31 @@ void _wlmaker_tl_menu_handle_workspace_changed(
     wlmaker_tl_menu_t *tl_menu_ptr = BS_CONTAINER_OF(
         listener_ptr, wlmaker_tl_menu_t, workspace_changed_listener);
 
-    // Destroy, then rebuild the workspaces submenu.
-    bs_dllist_node_t *dlnode_ptr;
-    while (NULL != (dlnode_ptr = bs_dllist_pop_front(
-                        &tl_menu_ptr->submenu_items))) {
-        wlmtk_menu_item_t *menu_item_ptr = BS_CONTAINER_OF(
-            dlnode_ptr, wlmaker_tl_menu_ws_item_t, dlnode)->menu_item_ptr;
-        wlmtk_menu_remove_item(
-            tl_menu_ptr->workspaces_submenu_ptr, menu_item_ptr);
-        // Its destroy handler frees the holder.
-        wlmtk_menu_item_destroy(menu_item_ptr);
-    }
+    // Every window has this menu, and each change to its scene nodes updates
+    // the whole scene: Switching workspaces keeps the list, and the items.
+    wlmaker_tl_menu_ws_match_t match = {
+        .dlnode_ptr = tl_menu_ptr->submenu_items.head_ptr, .match = true };
     wlmtk_desktop_for_each_workspace(
         tl_menu_ptr->server_ptr->desktop_ptr,
-        _wlmaker_tl_menu_workspace_iterator_create_item,
-        tl_menu_ptr);
+        _wlmaker_tl_menu_workspace_iterator_match_item,
+        &match);
+    if (!match.match || NULL != match.dlnode_ptr) {
+        // Destroy, then rebuild the workspaces submenu.
+        bs_dllist_node_t *dlnode_ptr;
+        while (NULL != (dlnode_ptr = bs_dllist_pop_front(
+                            &tl_menu_ptr->submenu_items))) {
+            wlmtk_menu_item_t *menu_item_ptr = BS_CONTAINER_OF(
+                dlnode_ptr, wlmaker_tl_menu_ws_item_t, dlnode)->menu_item_ptr;
+            wlmtk_menu_remove_item(
+                tl_menu_ptr->workspaces_submenu_ptr, menu_item_ptr);
+            // Its destroy handler frees the holder.
+            wlmtk_menu_item_destroy(menu_item_ptr);
+        }
+        wlmtk_desktop_for_each_workspace(
+            tl_menu_ptr->server_ptr->desktop_ptr,
+            _wlmaker_tl_menu_workspace_iterator_create_item,
+            tl_menu_ptr);
+    }
 
     // Disable the currently-active workspace.
     bs_dllist_for_each(
@@ -330,6 +352,33 @@ void _destroy(wlmaker_tl_menu_ws_item_t *ws_item_ptr)
         ws_item_ptr->menu_item_ptr = NULL;
     }
     free(ws_item_ptr);
+}
+
+/* ------------------------------------------------------------------------- */
+/** Compares the next item with the workspace. */
+void _wlmaker_tl_menu_workspace_iterator_match_item(
+    bs_dllist_node_t *dlnode_ptr,
+    void *ud_ptr)
+{
+    wlmaker_tl_menu_ws_match_t *match_ptr = ud_ptr;
+    if (NULL == match_ptr->dlnode_ptr) {
+        match_ptr->match = false;
+        return;
+    }
+    wlmaker_tl_menu_ws_item_t *ws_item_ptr = BS_CONTAINER_OF(
+        match_ptr->dlnode_ptr, wlmaker_tl_menu_ws_item_t, dlnode);
+    match_ptr->dlnode_ptr = match_ptr->dlnode_ptr->next_ptr;
+
+    wlmtk_workspace_t *workspace_ptr = wlmtk_workspace_from_dlnode(dlnode_ptr);
+    const char *name_ptr;
+    int index;
+    wlmtk_workspace_get_details(workspace_ptr, &name_ptr, &index);
+    const char *text_ptr = wlmtk_menu_item_get_text(ws_item_ptr->menu_item_ptr);
+    if (ws_item_ptr->workspace_ptr != workspace_ptr ||
+        NULL == text_ptr ||
+        0 != strcmp(text_ptr, name_ptr)) {
+        match_ptr->match = false;
+    }
 }
 
 /* ------------------------------------------------------------------------- */

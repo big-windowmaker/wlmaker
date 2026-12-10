@@ -447,6 +447,12 @@ bool wlmtk_menu_item_set_text(
 }
 
 /* ------------------------------------------------------------------------- */
+const char *wlmtk_menu_item_get_text(const wlmtk_menu_item_t *menu_item_ptr)
+{
+    return menu_item_ptr->text_ptr;
+}
+
+/* ------------------------------------------------------------------------- */
 bool wlmtk_menu_item_set_indicator(
     wlmtk_menu_item_t *menu_item_ptr,
     wlmtk_menu_item_indicator_t indicator,
