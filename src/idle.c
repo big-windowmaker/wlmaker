@@ -23,13 +23,21 @@
 
 #include <libbase/libbase.h>
 #include <libbase/plist.h>
+#include <errno.h>
+#include <inttypes.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/inotify.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <wayland-server-core.h>
 #include <wayland-server-protocol.h>
 #include <wayland-util.h>
 #define WLR_USE_UNSTABLE
 #include <wlr/types/wlr_idle_inhibit_v1.h>
+#include <wlr/types/wlr_idle_notify_v1.h>
 #undef WLR_USE_UNSTABLE
 
 #include "util/subprocess_monitor.h"
@@ -71,9 +79,23 @@ struct _wlmaker_idle_monitor_t {
 
     /** The wlroots idle inhibit manager. */
     struct wlr_idle_inhibit_manager_v1 *wlr_idle_inhibit_manager_v1_ptr;
+    /** The wlroots idle notifier, for ext-idle-notify-v1. */
+    struct wlr_idle_notifier_v1 *wlr_idle_notifier_v1_ptr;
 
     /** Whether the idle monitor is locked. Prevents timer registry. */
     bool                      locked;
+
+    /**
+     * Seconds from the 'SettingsFile' (`LockAfter=`), or -1 if not set
+     * there: 'IdleSeconds' applies then.
+     */
+    int64_t                   settings_seconds;
+    /** Basename of the 'SettingsFile', for the inotify events. */
+    char                      *settings_basename_ptr;
+    /** inotify file descriptor, watching the settings' directory. */
+    int                       inotify_fd;
+    /** Event source for @ref wlmaker_idle_monitor_t::inotify_fd. */
+    struct wl_event_source    *inotify_source_ptr;
 };
 
 /** State of an idle inhibitor. */
@@ -95,6 +117,16 @@ static void _wlmaker_idle_monitor_consider_locking(
 static int _wlmaker_idle_monitor_timer(void *data_ptr);
 
 static int _wlmaker_idle_msec(wlmaker_idle_monitor_t *idle_monitor_ptr);
+static void _wlmaker_idle_monitor_rearm(
+    wlmaker_idle_monitor_t *idle_monitor_ptr);
+static char *_wlmaker_idle_settings_path(
+    wlmaker_idle_monitor_t *idle_monitor_ptr);
+static void _wlmaker_idle_monitor_load_settings(
+    wlmaker_idle_monitor_t *idle_monitor_ptr);
+static void _wlmaker_idle_monitor_watch(
+    wlmaker_idle_monitor_t *idle_monitor_ptr);
+static int _wlmaker_idle_monitor_handle_inotify(
+    int fd, uint32_t mask, void *data_ptr);
 static bool _wlmaker_idle_monitor_add_inhibitor(
     wlmaker_idle_monitor_t *idle_monitor_ptr,
     struct wlr_idle_inhibitor_v1 *wlr_idle_inhibitor_v1_ptr);
@@ -118,6 +150,8 @@ wlmaker_idle_monitor_t *wlmaker_idle_monitor_create(
         1, sizeof(wlmaker_idle_monitor_t));
     if (NULL == monitor_ptr) return NULL;
     monitor_ptr->server_ptr = server_ptr;
+    monitor_ptr->inotify_fd = -1;
+    monitor_ptr->settings_seconds = -1;
     monitor_ptr->wl_event_loop_ptr = wl_display_get_event_loop(
         server_ptr->wl_display_ptr);
 
@@ -141,6 +175,21 @@ wlmaker_idle_monitor_t *wlmaker_idle_monitor_create(
         &monitor_ptr->wlr_idle_inhibit_manager_v1_ptr->events.new_inhibitor,
         &monitor_ptr->new_inhibitor_listener,
         _wlmaker_idle_monitor_handle_new_inhibitor);
+
+    monitor_ptr->wlr_idle_notifier_v1_ptr =
+        wlr_idle_notifier_v1_create(server_ptr->wl_display_ptr);
+    if (NULL == monitor_ptr->wlr_idle_notifier_v1_ptr) {
+        bs_log(BS_ERROR, "Failed wlr_idle_notifier_v1_create(%p)",
+               server_ptr->wl_display_ptr);
+        wlmaker_idle_monitor_destroy(monitor_ptr);
+        return NULL;
+    }
+
+    // 'SettingsFile': The time set in the session's preferences, read again
+    // when the file changes.
+    // The watch first: A change while the file is read is not missed.
+    _wlmaker_idle_monitor_watch(monitor_ptr);
+    _wlmaker_idle_monitor_load_settings(monitor_ptr);
 
     monitor_ptr->timer_event_source_ptr = wl_event_loop_add_timer(
         monitor_ptr->wl_event_loop_ptr,
@@ -179,12 +228,25 @@ void wlmaker_idle_monitor_destroy(wlmaker_idle_monitor_t *idle_monitor_ptr)
         idle_monitor_ptr->timer_event_source_ptr = NULL;
     }
 
+    if (NULL != idle_monitor_ptr->inotify_source_ptr) {
+        wl_event_source_remove(idle_monitor_ptr->inotify_source_ptr);
+        idle_monitor_ptr->inotify_source_ptr = NULL;
+    }
+    if (0 <= idle_monitor_ptr->inotify_fd) {
+        close(idle_monitor_ptr->inotify_fd);
+        idle_monitor_ptr->inotify_fd = -1;
+    }
+    if (NULL != idle_monitor_ptr->settings_basename_ptr) {
+        free(idle_monitor_ptr->settings_basename_ptr);
+        idle_monitor_ptr->settings_basename_ptr = NULL;
+    }
+
     if (NULL != idle_monitor_ptr->lock_config_dict_ptr) {
         bspl_dict_unref(idle_monitor_ptr->lock_config_dict_ptr);
         idle_monitor_ptr->lock_config_dict_ptr = NULL;
     }
 
-    // Note: The idle inhibit manager does not have a dtor.
+    // Note: The idle inhibit manager and the idle notifier do not have a dtor.
 
     free(idle_monitor_ptr);
 }
@@ -192,13 +254,13 @@ void wlmaker_idle_monitor_destroy(wlmaker_idle_monitor_t *idle_monitor_ptr)
 /* ------------------------------------------------------------------------- */
 void wlmaker_idle_monitor_reset(wlmaker_idle_monitor_t *idle_monitor_ptr)
 {
-    if (idle_monitor_ptr->locked) return;
+    // Notify ext-idle-notify-v1 clients also while locked: They may want to
+    // eg. power on the outputs again.
+    wlr_idle_notifier_v1_notify_activity(
+        idle_monitor_ptr->wlr_idle_notifier_v1_ptr,
+        idle_monitor_ptr->server_ptr->wlr_seat_ptr);
 
-    int rv = wl_event_source_timer_update(
-        idle_monitor_ptr->timer_event_source_ptr,
-        _wlmaker_idle_msec(idle_monitor_ptr));
-    BS_ASSERT(0 == rv);
-    idle_monitor_ptr->timer_expired = false;
+    _wlmaker_idle_monitor_rearm(idle_monitor_ptr);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -243,6 +305,8 @@ bool wlmaker_idle_monitor_lock(wlmaker_idle_monitor_t *idle_monitor_ptr)
 void wlmaker_idle_monitor_inhibit(wlmaker_idle_monitor_t *idle_monitor_ptr)
 {
     ++idle_monitor_ptr->inhibits;
+    wlr_idle_notifier_v1_set_inhibited(
+        idle_monitor_ptr->wlr_idle_notifier_v1_ptr, true);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -250,7 +314,43 @@ void wlmaker_idle_monitor_uninhibit(wlmaker_idle_monitor_t *idle_monitor_ptr)
 {
     BS_ASSERT(0 < idle_monitor_ptr->inhibits);
     --idle_monitor_ptr->inhibits;
-    _wlmaker_idle_monitor_consider_locking(idle_monitor_ptr);
+    wlr_idle_notifier_v1_set_inhibited(
+        idle_monitor_ptr->wlr_idle_notifier_v1_ptr,
+        0 < idle_monitor_ptr->inhibits);
+    // The last inhibitor is gone (a video paused, a game closed): The idle
+    // time counts from now on, as ext-idle-notify-v1 does. Locking at once,
+    // because the timer expired during the inhibit, would lock the screen
+    // right as the user stops watching.
+    if (0 == idle_monitor_ptr->inhibits) {
+        _wlmaker_idle_monitor_rearm(idle_monitor_ptr);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+bool wlmaker_idle_parse_settings(const char *text_ptr, int64_t *seconds_ptr)
+{
+    bool found = false;
+    while (NULL != text_ptr && '\0' != *text_ptr) {
+        const char *end_ptr = strchr(text_ptr, '\n');
+        size_t len = NULL != end_ptr ? (size_t)(end_ptr - text_ptr) :
+            strlen(text_ptr);
+        char line[128];
+        if (len < sizeof(line)) {
+            memcpy(line, text_ptr, len);
+            line[len] = '\0';
+            if ('\r' == line[0 < len ? len - 1 : 0]) line[len - 1] = '\0';
+            uint64_t v;
+            if (0 == strncmp(line, "LockAfter=", 10) &&
+                bs_strconvert_uint64(line + 10, &v, 10) &&
+                v < (INT32_MAX / 1000)) {
+                *seconds_ptr = (int64_t)v;
+                found = true;
+            }
+        }
+        if (NULL == end_ptr) break;
+        text_ptr = end_ptr + 1;
+    }
+    return found;
 }
 
 /* == Local (static) methods =============================================== */
@@ -306,6 +406,10 @@ int _wlmaker_idle_monitor_timer(void *data_ptr)
  */
 int _wlmaker_idle_msec(wlmaker_idle_monitor_t *idle_monitor_ptr)
 {
+    if (0 <= idle_monitor_ptr->settings_seconds) {
+        return (int)(1000 * idle_monitor_ptr->settings_seconds);
+    }
+
     const char *idle_seconds_ptr = bspl_dict_get_string_value(
         idle_monitor_ptr->lock_config_dict_ptr, "IdleSeconds");
     if (NULL == idle_seconds_ptr) return 0;
@@ -320,6 +424,142 @@ int _wlmaker_idle_msec(wlmaker_idle_monitor_t *idle_monitor_ptr)
 
     if (0 >= seconds) return 0;
     return 1000 * seconds;
+}
+
+/* ------------------------------------------------------------------------- */
+/** Arms the timer again with the configured time, unless locked. */
+void _wlmaker_idle_monitor_rearm(wlmaker_idle_monitor_t *idle_monitor_ptr)
+{
+    if (idle_monitor_ptr->locked) return;
+    if (NULL == idle_monitor_ptr->timer_event_source_ptr) return;
+
+    int rv = wl_event_source_timer_update(
+        idle_monitor_ptr->timer_event_source_ptr,
+        _wlmaker_idle_msec(idle_monitor_ptr));
+    BS_ASSERT(0 == rv);
+    idle_monitor_ptr->timer_expired = false;
+}
+
+/* ------------------------------------------------------------------------- */
+/** @return The expanded 'SettingsFile' path (~/ is $HOME), or NULL. */
+char *_wlmaker_idle_settings_path(wlmaker_idle_monitor_t *idle_monitor_ptr)
+{
+    const char *path_ptr = bspl_dict_get_string_value(
+        idle_monitor_ptr->lock_config_dict_ptr, "SettingsFile");
+    if (NULL == path_ptr || '\0' == *path_ptr) return NULL;
+    if (0 == strncmp(path_ptr, "~/", 2)) {
+        const char *home_ptr = getenv("HOME");
+        if (NULL == home_ptr || '\0' == *home_ptr) return NULL;
+        return bs_strdupf("%s/%s", home_ptr, path_ptr + 2);
+    }
+    return logged_strdup(path_ptr);
+}
+
+/* ------------------------------------------------------------------------- */
+/** Reads `LockAfter=` from the 'SettingsFile'. Missing: 'IdleSeconds'. */
+void _wlmaker_idle_monitor_load_settings(
+    wlmaker_idle_monitor_t *idle_monitor_ptr)
+{
+    int64_t seconds = -1;
+    char *path_ptr = _wlmaker_idle_settings_path(idle_monitor_ptr);
+    if (NULL != path_ptr) {
+        FILE *f_ptr = fopen(path_ptr, "r");
+        if (NULL != f_ptr) {
+            char text[4096];
+            size_t n = fread(text, 1, sizeof(text) - 1, f_ptr);
+            text[n] = '\0';
+            fclose(f_ptr);
+            if (!wlmaker_idle_parse_settings(text, &seconds)) seconds = -1;
+        }
+        free(path_ptr);
+    }
+    if (seconds != idle_monitor_ptr->settings_seconds) {
+        if (0 <= seconds) {
+            bs_log(BS_INFO, "Screen lock after %"PRId64" s of inactivity "
+                   "(0: never), from the settings file.", seconds);
+        }
+        idle_monitor_ptr->settings_seconds = seconds;
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/**
+ * Watches the settings file's directory: The file is replaced (renamed
+ * over) when changed. The directory is created if missing, so that the
+ * first change is seen, too.
+ */
+void _wlmaker_idle_monitor_watch(wlmaker_idle_monitor_t *idle_monitor_ptr)
+{
+    char *path_ptr = _wlmaker_idle_settings_path(idle_monitor_ptr);
+    if (NULL == path_ptr) return;
+    // The directory: "." for a bare file name (read relative to the current
+    // directory, too), "/" for a file in the root directory.
+    const char *dir_ptr = ".";
+    const char *basename_ptr = path_ptr;
+    char *slash_ptr = strrchr(path_ptr, '/');
+    if (NULL != slash_ptr) {
+        basename_ptr = slash_ptr + 1;
+        if (slash_ptr == path_ptr) {
+            dir_ptr = "/";
+        } else {
+            *slash_ptr = '\0';
+            dir_ptr = path_ptr;
+        }
+    }
+    if ('\0' == *basename_ptr) {
+        free(path_ptr);
+        return;
+    }
+    idle_monitor_ptr->settings_basename_ptr = logged_strdup(basename_ptr);
+    if (0 != mkdir(dir_ptr, 0755) && EEXIST != errno) {
+        bs_log(BS_DEBUG | BS_ERRNO, "Failed mkdir(%s)", dir_ptr);
+    }
+    idle_monitor_ptr->inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (0 > idle_monitor_ptr->inotify_fd ||
+        0 > inotify_add_watch(
+            idle_monitor_ptr->inotify_fd, dir_ptr,
+            IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM)) {
+        bs_log(BS_WARNING | BS_ERRNO, "Failed to watch %s", dir_ptr);
+        free(path_ptr);
+        return;
+    }
+    free(path_ptr);
+    idle_monitor_ptr->inotify_source_ptr = wl_event_loop_add_fd(
+        idle_monitor_ptr->wl_event_loop_ptr,
+        idle_monitor_ptr->inotify_fd, WL_EVENT_READABLE,
+        _wlmaker_idle_monitor_handle_inotify, idle_monitor_ptr);
+}
+
+/* ------------------------------------------------------------------------- */
+/** A change in the settings' directory: Reloads, if it is the file. */
+int _wlmaker_idle_monitor_handle_inotify(
+    int fd,
+    __UNUSED__ uint32_t mask,
+    void *data_ptr)
+{
+    wlmaker_idle_monitor_t *idle_monitor_ptr = data_ptr;
+    char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
+    bool reload = false;
+    for (;;) {
+        ssize_t len = read(fd, buf, sizeof(buf));
+        if (0 >= len) break;
+        for (char *p = buf; p < buf + len; ) {
+            struct inotify_event *e_ptr = (struct inotify_event *)p;
+            if (0 < e_ptr->len &&
+                NULL != idle_monitor_ptr->settings_basename_ptr &&
+                0 == strcmp(e_ptr->name,
+                            idle_monitor_ptr->settings_basename_ptr)) {
+                reload = true;
+            }
+            p += sizeof(struct inotify_event) + e_ptr->len;
+        }
+    }
+    if (reload) {
+        _wlmaker_idle_monitor_load_settings(idle_monitor_ptr);
+        // The new time counts from now.
+        _wlmaker_idle_monitor_rearm(idle_monitor_ptr);
+    }
+    return 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -422,6 +662,46 @@ void _wlmaker_idle_monitor_handle_unlock(
     wlmtk_util_disconnect_listener(&idle_monitor_ptr->unlock_listener);
     idle_monitor_ptr->locked = false;
     wlmaker_idle_monitor_reset(idle_monitor_ptr);
+}
+
+/* == Unit tests =========================================================== */
+
+static void _wlmaker_idle_test_parse_settings(bs_test_t *test_ptr);
+
+/** Unit test cases. */
+static const bs_test_case_t _wlmaker_idle_test_cases[] = {
+    { true, "parse_settings", _wlmaker_idle_test_parse_settings },
+    BS_TEST_CASE_SENTINEL()
+};
+
+const bs_test_set_t wlmaker_idle_test_set = BS_TEST_SET(
+    true, "idle", _wlmaker_idle_test_cases);
+
+/* ------------------------------------------------------------------------- */
+/** Parses `LockAfter=` from the settings file's text. */
+void _wlmaker_idle_test_parse_settings(bs_test_t *test_ptr)
+{
+    int64_t s = -1;
+    BS_TEST_VERIFY_TRUE(test_ptr, wlmaker_idle_parse_settings(
+                            "[Idle]\nLockAfter=900\nGamepad=true\n", &s));
+    BS_TEST_VERIFY_EQ(test_ptr, 900, s);
+    BS_TEST_VERIFY_TRUE(test_ptr, wlmaker_idle_parse_settings(
+                            "LockAfter=0", &s));
+    BS_TEST_VERIFY_EQ(test_ptr, 0, s);
+    BS_TEST_VERIFY_TRUE(test_ptr, wlmaker_idle_parse_settings(
+                            "LockAfter=60\r\n", &s));
+    BS_TEST_VERIFY_EQ(test_ptr, 60, s);
+    s = -1;
+    BS_TEST_VERIFY_FALSE(test_ptr, wlmaker_idle_parse_settings(
+                             "[Idle]\nGamepad=false\n", &s));
+    BS_TEST_VERIFY_FALSE(test_ptr, wlmaker_idle_parse_settings(
+                             "LockAfter=-5\nLockAfter=abc\n", &s));
+    BS_TEST_VERIFY_FALSE(test_ptr, wlmaker_idle_parse_settings(
+                             "LockAfter=99999999999\n", &s));
+    BS_TEST_VERIFY_FALSE(test_ptr, wlmaker_idle_parse_settings(
+                             " LockAfter=5\n#LockAfter=5\n", &s));
+    BS_TEST_VERIFY_FALSE(test_ptr, wlmaker_idle_parse_settings("", &s));
+    BS_TEST_VERIFY_EQ(test_ptr, -1, s);
 }
 
 /* == End of idle.c ======================================================== */
