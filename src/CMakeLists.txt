@@ -109,6 +109,7 @@ target_sources(wlmaker_lib PRIVATE
   dockapp_prefs.c
   i18n.c
   dockapps.c
+  dynamic_workspaces.c
   icon_manager.c
   force_close.c
   idle.c

@@ -187,6 +187,23 @@ wlmaker_scroll_result_t wlmaker_scroll_command(
     const char *arg_ptr);
 
 /**
+ * Moves the active window to another strip, beside the active column there.
+ * The focus stays with the workspace.
+ *
+ * @param scroll_ptr
+ * @param workspace_ptr
+ * @param wlr_output_ptr
+ * @param column              Whether the window's whole column moves.
+ *
+ * @return false if the active window is in no strip, or in that one already.
+ */
+bool wlmaker_scroll_send(
+    wlmaker_scroll_t *scroll_ptr,
+    wlmtk_workspace_t *workspace_ptr,
+    struct wlr_output *wlr_output_ptr,
+    bool column);
+
+/**
  * @param scroll_ptr
  * @param workspace_ptr
  * @param wlr_output_ptr

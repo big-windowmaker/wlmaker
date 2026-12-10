@@ -27,7 +27,6 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <wayland-server-core.h>
 
 #define WLR_USE_UNSTABLE
@@ -1232,18 +1231,10 @@ static void _strip_fit(strip_t *strip_ptr, const wz_view_ctx *ctx_ptr)
         s, ctx_ptr, strip_ptr->view, &strip_ptr->nleft, &strip_ptr->nright);
 }
 
-/** @return Milliseconds of the monotonic clock. */
-static double _now_msec(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
-}
-
 /** Has the output's frames drive the strip. */
 static void _strip_start(strip_t *strip_ptr, struct wlr_output *wlr_output_ptr)
 {
-    strip_ptr->start_msec = _now_msec();
+    strip_ptr->start_msec = bs_mono_nsec() / 1e6;
     strip_ptr->frame_msec = strip_ptr->start_msec;
     if (strip_ptr->clock_output_ptr != wlr_output_ptr) {
         _strip_stop(strip_ptr);
@@ -1439,18 +1430,36 @@ strip_t *_strip_of_active_window(wlmaker_scroll_t *scroll_ptr)
 
 /* == Relayout ============================================================= */
 
-/** Moves a column to the end of another strip, with the width to match. */
-static void _send_column(strip_t *from_ptr, int col, strip_t *to_ptr)
+/**
+ * Moves a column to another strip, with the width to match.
+ *
+ * @param from_ptr
+ * @param col                 The column, at `from_ptr`.
+ * @param to_ptr
+ * @param at                  Its place there.
+ * @param activate            Whether it becomes the active column there.
+ *
+ * @return false if out of memory.
+ */
+static bool _send_column(
+    strip_t *from_ptr,
+    int col,
+    strip_t *to_ptr,
+    int at,
+    bool activate)
 {
     wz_scroll_col c = from_ptr->s.col[col];
     int active = to_ptr->s.active;
-    if (!wz_scroll_send_column(
-            &to_ptr->s, to_ptr->s.ncol, &from_ptr->s, col)) return;
-    if (0 <= active) to_ptr->s.active = active;
+    if (!wz_scroll_send_column(&to_ptr->s, at, &from_ptr->s, col)) {
+        return false;
+    }
+    if (!activate && 0 <= active) {
+        to_ptr->s.active = active + (active >= at ? 1 : 0);
+    }
     if (0 < from_ptr->area_width && 0 < to_ptr->area_width) {
         const wz_scroll_params *p_ptr =
             &to_ptr->scroll_ptr->cfg_ptr->scroll_p;
-        wz_scroll_col *col_ptr = &to_ptr->s.col[to_ptr->s.ncol - 1];
+        wz_scroll_col *col_ptr = &to_ptr->s.col[at];
         col_ptr->width = _scaled_width(
             from_ptr, p_ptr, c.width, to_ptr->area_width);
         col_ptr->restore = _scaled_width(
@@ -1461,6 +1470,7 @@ static void _send_column(strip_t *from_ptr, int col, strip_t *to_ptr)
         w->strip_ptr = to_ptr;
         w->placed = false;
     }
+    return true;
 }
 
 /**
@@ -1494,9 +1504,8 @@ static void _follow_outputs(wlmaker_scroll_t *scroll_ptr)
                         w->home_strip_ptr = strip_ptr;
                     }
                 }
-                int before = strip_ptr->s.ncol;
-                _send_column(strip_ptr, 0, to_ptr);
-                if (before == strip_ptr->s.ncol) break;
+                if (!_send_column(
+                        strip_ptr, 0, to_ptr, to_ptr->s.ncol, false)) break;
             }
             continue;
         }
@@ -1517,9 +1526,10 @@ static void _follow_outputs(wlmaker_scroll_t *scroll_ptr)
                     ((scroll_window_t*)(intptr_t)
                      from_ptr->s.col[c].id[r])->home_strip_ptr = NULL;
                 }
-                int before = from_ptr->s.ncol;
-                _send_column(from_ptr, c, strip_ptr);
-                if (before == from_ptr->s.ncol) break;
+                if (!_send_column(
+                        from_ptr, c, strip_ptr, strip_ptr->s.ncol, false)) {
+                    break;
+                }
             }
         }
     }
@@ -1540,6 +1550,56 @@ static int _by_strip(const void *a_ptr, const void *b_ptr)
         if (ca != cb) return ca < cb ? -1 : 1;
     }
     return a->seq < b->seq ? -1 : a->seq > b->seq;
+}
+
+/* ------------------------------------------------------------------------- */
+bool wlmaker_scroll_send(
+    wlmaker_scroll_t *scroll_ptr,
+    wlmtk_workspace_t *workspace_ptr,
+    struct wlr_output *wlr_output_ptr,
+    bool column)
+{
+    strip_t *from_ptr = _strip_of_active_window(scroll_ptr);
+    if (NULL == from_ptr) return false;
+    strip_t *to_ptr = _strip(scroll_ptr, workspace_ptr, wlr_output_ptr, true);
+    if (NULL == to_ptr || from_ptr == to_ptr) return false;
+    const wz_scroll_params *p_ptr = &scroll_ptr->cfg_ptr->scroll_p;
+    struct wlr_box area = wlmtk_desktop_get_usable_area(
+        scroll_ptr->server_ptr->desktop_ptr, wlr_output_ptr);
+    if (0 == to_ptr->area_width) _strip_set_area(to_ptr, p_ptr, area.width);
+
+    wz_scroll *s = &from_ptr->s;
+    if (!column && 1 < s->col[s->active].n) {
+        int width = s->col[s->active].width;
+        if (!wz_scroll_expel(s, width)) return false;
+    }
+    wz_scroll_col c = s->col[s->active];
+    int at = to_ptr->s.active + 1;
+    if (!_send_column(from_ptr, s->active, to_ptr, at, true)) return false;
+    from_ptr->opened_id = 0;
+    from_ptr->keep_view = false;
+    to_ptr->opened_id = 0;
+    to_ptr->keep_view = false;
+
+    if (from_ptr->workspace_ptr != workspace_ptr) {
+        // What the strip left behind activates is next in line for the focus.
+        scroll_window_t *next_ptr =
+            (scroll_window_t*)(intptr_t)wz_scroll_active_id(s);
+        if (NULL != next_ptr) {
+            wlmtk_workspace_raise_window(
+                from_ptr->workspace_ptr, next_ptr->window_ptr);
+        }
+        scroll_ptr->transferring = true;
+        for (int i = 1; i <= c.n; ++i) {
+            // The active one comes last, and so to the top.
+            scroll_window_t *w =
+                (scroll_window_t*)(intptr_t)c.id[(c.active + i) % c.n];
+            wlmtk_workspace_transfer_window(w->window_ptr, workspace_ptr);
+        }
+        scroll_ptr->transferring = false;
+    }
+    wlmaker_scroll_mark(scroll_ptr);
+    return true;
 }
 
 /**
@@ -1860,7 +1920,7 @@ void _handle_frame(struct wl_listener *listener_ptr, __UNUSED__ void *data_ptr)
         _strip_settle(strip_ptr);
         return;
     }
-    double now = _now_msec();
+    double now = bs_mono_nsec() / 1e6;
     if (0 != strip_ptr->edge_speed) {
         wz_view_ctx ctx = _strip_ctx(strip_ptr, o);
         strip_ptr->view = wz_view_clamp(

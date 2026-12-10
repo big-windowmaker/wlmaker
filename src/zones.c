@@ -64,6 +64,7 @@ void wlmaker_zones_command(__UNUSED__ wlmaker_zones_t *zones_ptr,
 #include <wlr/util/edges.h>
 #undef WLR_USE_UNSTABLE
 
+#include "dynamic_workspaces.h"
 #include "i18n.h"
 #include "input/manager.h"
 #include "scroll.h"
@@ -273,6 +274,10 @@ struct _wlmaker_zones_t {
     zones_tset_t              tsets[TSETS_MAX];
     /** The scrolling. */
     wlmaker_scroll_t          *scroll_ptr;
+    /** The workspaces that come and go, in the scrolling. */
+    wlmaker_dynamic_workspaces_t *dynamic_ptr;
+    /** The scrolling was entered, and did not find its strips yet. */
+    bool                      scroll_entering;
     /** What was wrong in the configuration file, NULL if nothing was. */
     char                      *cfg_problem_ptr;
     /** Undo and redo. */
@@ -2120,9 +2125,8 @@ static bool _scroll_cmd(wlmaker_zones_t *zones_ptr, const char *op, const char *
 }
 
 /** Applies the rules to the windows of the current workspace. */
-static void _rules_run(void *ud_ptr)
+static void _rules_run(wlmaker_zones_t *zones_ptr)
 {
-    wlmaker_zones_t *zones_ptr = ud_ptr;
     wlmtk_workspace_t *ws_ptr = wlmtk_desktop_get_current_workspace(
         zones_ptr->server_ptr->desktop_ptr);
     if (NULL == ws_ptr || !zones_ptr->cfg.rules_enabled ||
@@ -2135,10 +2139,53 @@ static void _rules_run(void *ud_ptr)
     }
 }
 
+/** Implements @ref wlmaker_scroll_owner_t::prepare. */
+static void _scroll_prepare(void *ud_ptr)
+{
+    wlmaker_zones_t *zones_ptr = ud_ptr;
+    _rules_run(zones_ptr);
+    if (zones_ptr->scroll_entering) {
+        // The strips know their workspaces by number: None goes before that.
+        zones_ptr->scroll_entering = false;
+        wlmaker_scroll_mark(zones_ptr->scroll_ptr);
+    } else {
+        wlmaker_dynamic_workspaces_refresh(zones_ptr->dynamic_ptr);
+    }
+}
+
 /** Implements the `keep` argument of @ref wlmaker_scroll_leave. */
 static bool _keep_for_tiling(void *ud_ptr, struct wlr_output *wlr_output_ptr)
 {
     return _autotile_on(ud_ptr, wlr_output_ptr);
+}
+
+/** Implements the `keep` argument of @ref wlmaker_scroll_leave. */
+static bool _keep_all(
+    __UNUSED__ void *ud_ptr,
+    __UNUSED__ struct wlr_output *wlr_output_ptr)
+{
+    return true;
+}
+
+/** Has the scrolling, and its workspaces, as the configuration wants them. */
+static void _scroll_enter(wlmaker_zones_t *zones_ptr)
+{
+    bool dynamic = zones_ptr->cfg.live.dynamic;
+    if (dynamic !=
+        wlmaker_dynamic_workspaces_active(zones_ptr->dynamic_ptr)) {
+        // The strips find their windows again, in the other workspaces.
+        wlmaker_scroll_leave(zones_ptr->scroll_ptr, _keep_all);
+        if (dynamic) {
+            wlmaker_dynamic_workspaces_enter(zones_ptr->dynamic_ptr);
+        } else {
+            wlmaker_dynamic_workspaces_leave(zones_ptr->dynamic_ptr);
+        }
+    }
+    if (!wlmaker_scroll_active(zones_ptr->scroll_ptr)) {
+        zones_ptr->scroll_entering = true;
+        wlmaker_scroll_enter(zones_ptr->scroll_ptr);
+    }
+    wlmaker_scroll_mark(zones_ptr->scroll_ptr);
 }
 
 int _wlmaker_zones_tile_run(void *data_ptr)
@@ -2150,13 +2197,15 @@ int _wlmaker_zones_tile_run(void *data_ptr)
     int wsn = _workspace_number(zones_ptr);
 
     if (zones_ptr->cfg.scroll) {
-        wlmaker_scroll_enter(zones_ptr->scroll_ptr);
-        wlmaker_scroll_mark(zones_ptr->scroll_ptr);
+        _scroll_enter(zones_ptr);
         return 0;
     }
     // To the tiling, the windows stay for it. To Zones or off, they go back
     // to how they were there.
     wlmaker_scroll_leave(zones_ptr->scroll_ptr, _keep_for_tiling);
+    wlmaker_dynamic_workspaces_leave(zones_ptr->dynamic_ptr);
+    ws_ptr = wlmtk_desktop_get_current_workspace(
+        zones_ptr->server_ptr->desktop_ptr);
     _rules_run(zones_ptr);
 
     bs_dllist_t *list_ptr = wlmtk_workspace_get_windows_dllist(ws_ptr);
@@ -2323,7 +2372,9 @@ int _wlmaker_zones_tile_run(void *data_ptr)
 void _wlmaker_zones_tile_mark(wlmaker_zones_t *zones_ptr)
 {
     if (zones_ptr->cfg.scroll &&
-        wlmaker_scroll_active(zones_ptr->scroll_ptr)) {
+        wlmaker_scroll_active(zones_ptr->scroll_ptr) &&
+        wlmaker_dynamic_workspaces_active(zones_ptr->dynamic_ptr) ==
+        (bool)zones_ptr->cfg.live.dynamic) {
         wlmaker_scroll_mark(zones_ptr->scroll_ptr);
     } else if (NULL != zones_ptr->tile_timer_ptr) {
         wl_event_source_timer_update(zones_ptr->tile_timer_ptr, 40);
@@ -2468,6 +2519,7 @@ static void _wlmaker_zones_handle_output_layout_change(
         listener_ptr, wlmaker_zones_t, output_layout_change_listener);
     _picker_close(zones_ptr);
     _wlmaker_zones_overlay_hide(zones_ptr);
+    wlmaker_dynamic_workspaces_outputs_changed(zones_ptr->dynamic_ptr);
     wlmaker_scroll_outputs_changed(zones_ptr->scroll_ptr);
     _wlmaker_zones_tile_mark(zones_ptr);
 }
@@ -2541,6 +2593,31 @@ static void _swap(wlmaker_zones_t *zones_ptr, zones_window_t *w, int dir)
     _wlmaker_zones_tile_mark(zones_ptr);
 }
 
+/**
+ * @return The output next to `o` in the direction, NULL if none.
+ *
+ * @param zones_ptr
+ * @param o
+ * @param dir
+ * @param px                  Set to a point at its near edge. May be NULL.
+ * @param py
+ */
+static struct wlr_output *_output_beside(wlmaker_zones_t *zones_ptr, struct wlr_output *o,
+                                         int dir, double *px, double *py)
+{
+    struct wlr_box ob = _output_box(zones_ptr, o);
+    double x = ob.x + ob.width / 2.0, y = ob.y + ob.height / 2.0;
+    if (WZ_LEFT == dir) x = ob.x - 1;
+    if (WZ_RIGHT == dir) x = ob.x + ob.width + 1;
+    if (WZ_UP == dir) y = ob.y - 1;
+    if (WZ_DOWN == dir) y = ob.y + ob.height + 1;
+    if (NULL != px) *px = x;
+    if (NULL != py) *py = y;
+    struct wlr_output *next = wlr_output_layout_output_at(
+        zones_ptr->server_ptr->wlr_output_layout_ptr, x, y);
+    return next != o ? next : NULL;
+}
+
 /** Moves the active window to the neighbouring zone (or output). */
 static void _move(wlmaker_zones_t *zones_ptr, int dir)
 {
@@ -2567,16 +2644,9 @@ static void _move(wlmaker_zones_t *zones_ptr, int dir)
         _snap_to(zones_ptr, window_ptr, o, nb);
         return;
     }
-    // Next output in that direction.
-    struct wlr_box ob = _output_box(zones_ptr, o);
-    double px = ob.x + ob.width / 2.0, py = ob.y + ob.height / 2.0;
-    if (WZ_LEFT == dir) px = ob.x - 1;
-    if (WZ_RIGHT == dir) px = ob.x + ob.width + 1;
-    if (WZ_UP == dir) py = ob.y - 1;
-    if (WZ_DOWN == dir) py = ob.y + ob.height + 1;
-    struct wlr_output *next = wlr_output_layout_output_at(
-        zones_ptr->server_ptr->wlr_output_layout_ptr, px, py);
-    if (NULL == next || next == o) return;
+    double px, py;
+    struct wlr_output *next = _output_beside(zones_ptr, o, dir, &px, &py);
+    if (NULL == next) return;
     k = _zones_for(zones_ptr, next, z, NULL);
     if (0 < k) _snap_to(zones_ptr, window_ptr, next, wz_zone_at(z, k, (int)px, (int)py));
 }
@@ -2756,6 +2826,268 @@ static const char *_field(const char *s, char *buf, size_t len)
     return buf;
 }
 
+/* == Workspaces and monitors ============================================== */
+
+/** Shows the workspace, with the focus on the window, or on its last one. */
+static void _go_to(wlmaker_zones_t *zones_ptr, wlmtk_workspace_t *ws_ptr,
+                   wlmtk_window_t *window_ptr)
+{
+    wlmtk_desktop_switch_to_workspace(zones_ptr->server_ptr->desktop_ptr, ws_ptr);
+    if (NULL == window_ptr) return;
+    wlmtk_workspace_activate_window(ws_ptr, window_ptr);
+    wlmtk_workspace_raise_window(ws_ptr, window_ptr);
+}
+
+/** @return The output with the focus. */
+static struct wlr_output *_focused_output(wlmaker_zones_t *zones_ptr)
+{
+    struct wlr_output *o = wlmtk_workspace_get_wlr_output(
+        wlmtk_desktop_get_current_workspace(zones_ptr->server_ptr->desktop_ptr));
+    wlmtk_window_t *window_ptr = _active(zones_ptr);
+    if (NULL == o && NULL != window_ptr) o = wlmtk_window_get_wlr_output(window_ptr);
+    return NULL != o ? o : wlmaker_server_get_output_at_cursor(zones_ptr->server_ptr);
+}
+
+/**
+ * Sends the active window, or its column, to a workspace on an output. The
+ * focus goes along.
+ */
+static bool _send(wlmaker_zones_t *zones_ptr, wlmtk_workspace_t *ws_ptr,
+                  struct wlr_output *o, bool column)
+{
+    wlmtk_window_t *window_ptr = _active(zones_ptr);
+    if (NULL == window_ptr || NULL == ws_ptr || NULL == o) return false;
+    struct wlr_output *from = wlmtk_window_get_wlr_output(window_ptr);
+    if (from == o && wlmtk_window_get_workspace(window_ptr) == ws_ptr) return false;
+    if (!wlmaker_scroll_send(zones_ptr->scroll_ptr, ws_ptr, o, column)) {
+        wlmtk_workspace_transfer_window(window_ptr, ws_ptr);
+        if (NULL != from && from != o) {
+            struct wlr_box a = _output_box(zones_ptr, from), b = _output_box(zones_ptr, o);
+            wlmtk_workspace_shift_window(window_ptr, &a, &b);
+        }
+    }
+    _go_to(zones_ptr, ws_ptr, window_ptr);
+    _wlmaker_zones_tile_mark(zones_ptr);
+    return true;
+}
+
+/** Gives the focus to the output beside the one that has it. */
+static bool _focus_output(wlmaker_zones_t *zones_ptr, int dir)
+{
+    wlmtk_desktop_t *desktop_ptr = zones_ptr->server_ptr->desktop_ptr;
+    struct wlr_output *o = _focused_output(zones_ptr);
+    if (NULL != o) o = _output_beside(zones_ptr, o, dir, NULL, NULL);
+    wlmtk_workspace_t *ws_ptr = NULL != o ?
+        wlmtk_desktop_get_shown_workspace(desktop_ptr, o) : NULL;
+    if (NULL == ws_ptr) return false;
+    wlmtk_window_t *window_ptr = NULL;
+    wlmaker_scroll_strip_t strip;
+    if (ws_ptr == wlmtk_desktop_get_current_workspace(desktop_ptr)) {
+        // It spans the outputs: Whichever window is on top over there.
+        if (wlmaker_scroll_get_strip(zones_ptr->scroll_ptr, ws_ptr, o, &strip)) {
+            window_ptr = wlmaker_scroll_window(wz_scroll_active_id(strip.scroll_ptr));
+        }
+        for (bs_dllist_node_t *d = wlmtk_workspace_get_windows_dllist(ws_ptr)->head_ptr;
+             NULL == window_ptr && NULL != d; d = d->next_ptr) {
+            wlmtk_window_t *c = wlmtk_window_from_dlnode(d);
+            if (!wlmtk_window_is_minimized(c) &&
+                wlmtk_window_get_wlr_output(c) == o) window_ptr = c;
+        }
+        if (NULL == window_ptr) return false;
+    }
+    _go_to(zones_ptr, ws_ptr, window_ptr);
+    return true;
+}
+
+/**
+ * Focuses in the direction. At the end of the strip it goes on as the
+ * configuration has it (FocusEdge).
+ */
+static void _focus_step(wlmaker_zones_t *zones_ptr, const char *arg_ptr)
+{
+    int dir = _dir(arg_ptr);
+    switch (wlmaker_scroll_command(zones_ptr->scroll_ptr, "focus", arg_ptr)) {
+    case WLMAKER_SCROLL_OK:
+        return;
+    case WLMAKER_SCROLL_UNCHANGED:
+        if (WZ_FOCUS_CROSS == zones_ptr->cfg.focus_edge) {
+            _focus_output(zones_ptr, dir);
+        } else if (WZ_FOCUS_WRAP == zones_ptr->cfg.focus_edge &&
+                   (WZ_LEFT == dir || WZ_RIGHT == dir)) {
+            wlmaker_scroll_command(zones_ptr->scroll_ptr, "focus",
+                                   WZ_LEFT == dir ? "last" : "first");
+        }
+        return;
+    default:
+        // No window has the focus, or it is not in a strip.
+        if (NULL == _active(zones_ptr)) {
+            _focus_output(zones_ptr, dir);
+        } else {
+            _focus(zones_ptr, dir);
+        }
+    }
+}
+
+/** Looks for a workspace by its name. */
+typedef struct {
+    /** The name. */
+    const char                *name_ptr;
+    /** The first workspace of that name. */
+    wlmtk_workspace_t         *found_ptr;
+} _named_workspace_t;
+
+/** Iterator for @ref _workspace_target. */
+static void _match_name(bs_dllist_node_t *dlnode_ptr, void *ud_ptr)
+{
+    _named_workspace_t *n = ud_ptr;
+    const char *name_ptr;
+    int number;
+    wlmtk_workspace_t *ws_ptr = wlmtk_workspace_from_dlnode(dlnode_ptr);
+    wlmtk_workspace_get_details(ws_ptr, &name_ptr, &number);
+    if (NULL == n->found_ptr && 0 == strcmp(name_ptr, n->name_ptr)) n->found_ptr = ws_ptr;
+}
+
+/**
+ * @return The workspace for a word: next, previous, first, last, its number,
+ * its name, or "new" (one more, below the current). NULL if there is none.
+ */
+static wlmtk_workspace_t *_workspace_target(wlmaker_zones_t *zones_ptr, const char *word_ptr)
+{
+    wlmtk_desktop_t *desktop_ptr = zones_ptr->server_ptr->desktop_ptr;
+    wlmtk_workspace_t *ws_ptr = wlmtk_desktop_get_current_workspace(desktop_ptr);
+    if (NULL == word_ptr || '\0' == *word_ptr) return NULL;
+    if (0 == strcmp(word_ptr, "new")) {
+        return wlmaker_dynamic_workspaces_insert(zones_ptr->dynamic_ptr, true);
+    }
+    bool next = 0 == strcmp(word_ptr, "next");
+    if (next || 0 == strcmp(word_ptr, "previous")) {
+        return wlmtk_desktop_neighbor_workspace(ws_ptr, next);
+    }
+    if (0 == strcmp(word_ptr, "first")) return wlmtk_desktop_get_workspace_at(desktop_ptr, 0);
+    bool last = 0 == strcmp(word_ptr, "last");
+    char *end_ptr;
+    long number = strtol(word_ptr, &end_ptr, 10);
+    if (last || (end_ptr != word_ptr && '\0' == *end_ptr)) {
+        if (!last && 0 >= number) return NULL;
+        ws_ptr = last ? NULL : wlmtk_desktop_get_workspace_at(desktop_ptr, (size_t)number - 1);
+        if (NULL != ws_ptr ||
+            (!last && !wlmaker_dynamic_workspaces_active(zones_ptr->dynamic_ptr))) {
+            return ws_ptr;
+        }
+        // Beyond the last one, the empty one at the end.
+        ws_ptr = wlmtk_desktop_get_workspace_at(desktop_ptr, 0);
+        for (wlmtk_workspace_t *n = ws_ptr; NULL != n;
+             n = wlmtk_desktop_neighbor_workspace(n, true)) ws_ptr = n;
+        return ws_ptr;
+    }
+    _named_workspace_t named = { .name_ptr = word_ptr };
+    wlmtk_desktop_for_each_workspace(desktop_ptr, _match_name, &named);
+    return named.found_ptr;
+}
+
+/** Lists the workspaces, one per line. */
+static void _workspace_list(wlmaker_zones_t *zones_ptr, char *out_ptr, size_t out_len)
+{
+    wlmtk_desktop_t *desktop_ptr = zones_ptr->server_ptr->desktop_ptr;
+    struct wlr_output_layout_output *lo;
+    wl_list_for_each(lo, &zones_ptr->server_ptr->wlr_output_layout_ptr->outputs, link) {
+        // The first of those on the output: From the shown one, backwards.
+        wlmtk_workspace_t *ws_ptr = wlmtk_desktop_get_shown_workspace(desktop_ptr, lo->output);
+        for (wlmtk_workspace_t *p = ws_ptr; NULL != p;
+             p = wlmtk_desktop_neighbor_workspace(p, false)) ws_ptr = p;
+        for (; NULL != ws_ptr; ws_ptr = wlmtk_desktop_neighbor_workspace(ws_ptr, true)) {
+            const char *name_ptr;
+            int number;
+            char name[128];
+            wlmtk_workspace_get_details(ws_ptr, &name_ptr, &number);
+            _out(out_ptr, out_len, "%s\tnumber=%d\tshown=%d\tcurrent=%d\tnamed=%d\twindows=%zu\t%s\n",
+                 NULL != wlmtk_workspace_get_wlr_output(ws_ptr) ? lo->output->name : "*",
+                 number, wlmtk_workspace_shown(ws_ptr),
+                 ws_ptr == wlmtk_desktop_get_current_workspace(desktop_ptr),
+                 wlmaker_dynamic_workspaces_is_named(zones_ptr->dynamic_ptr, ws_ptr),
+                 bs_dllist_size(wlmtk_workspace_get_windows_dllist(ws_ptr)),
+                 _field(name_ptr, name, sizeof(name)));
+        }
+        if (!wlmaker_dynamic_workspaces_active(zones_ptr->dynamic_ptr)) return;
+    }
+}
+
+/**
+ * Commands on workspaces: list; next|previous|first|last|N|NAME;
+ * move-window|move-column TARGET|new; add above|below; move up|down;
+ * to-monitor DIRECTION; name [NAME].
+ *
+ * @return false if there is no such command, or it cannot be done.
+ */
+static bool _workspace_command(wlmaker_zones_t *zones_ptr, char *op_ptr,
+                               char *out_ptr, size_t out_len)
+{
+    if (NULL == op_ptr) return false;
+    char *arg_ptr = strchr(op_ptr, ' ');
+    if (NULL != arg_ptr) *arg_ptr++ = '\0';
+    if (0 == strcmp(op_ptr, "list")) {
+        _workspace_list(zones_ptr, out_ptr, out_len);
+        return true;
+    }
+    bool column = 0 == strcmp(op_ptr, "move-column");
+    if (column || 0 == strcmp(op_ptr, "move-window")) {
+        if (NULL == _active(zones_ptr)) return false;
+        wlmtk_workspace_t *ws_ptr = _workspace_target(zones_ptr, arg_ptr);
+        struct wlr_output *o = NULL != ws_ptr ? wlmtk_workspace_get_wlr_output(ws_ptr) : NULL;
+        return _send(zones_ptr, ws_ptr, NULL != o ? o : _focused_output(zones_ptr), column);
+    }
+    if (0 == strcmp(op_ptr, "add")) {
+        int dir = NULL == arg_ptr || 0 == strcmp(arg_ptr, "below") ? WZ_DOWN :
+            0 == strcmp(arg_ptr, "above") ? WZ_UP : -1;
+        wlmtk_workspace_t *ws_ptr = 0 > dir ? NULL : wlmaker_dynamic_workspaces_insert(
+            zones_ptr->dynamic_ptr, WZ_DOWN == dir);
+        if (NULL != ws_ptr) _go_to(zones_ptr, ws_ptr, NULL);
+        return NULL != ws_ptr;
+    }
+    if (0 == strcmp(op_ptr, "move")) {
+        int dir = _dir(arg_ptr);
+        return (WZ_UP == dir || WZ_DOWN == dir) &&
+            wlmaker_dynamic_workspaces_reorder(zones_ptr->dynamic_ptr, WZ_DOWN == dir);
+    }
+    if (0 == strcmp(op_ptr, "to-monitor")) {
+        struct wlr_output *o = _focused_output(zones_ptr);
+        if (0 > _dir(arg_ptr) || NULL == o) return false;
+        return wlmaker_dynamic_workspaces_to_output(
+            zones_ptr->dynamic_ptr,
+            _output_beside(zones_ptr, o, _dir(arg_ptr), NULL, NULL));
+    }
+    if (0 == strcmp(op_ptr, "name")) {
+        return wlmaker_dynamic_workspaces_set_name(zones_ptr->dynamic_ptr, arg_ptr);
+    }
+    if (0 == strcmp(op_ptr, "focus")) {
+        op_ptr = arg_ptr;
+    } else if (NULL != arg_ptr) {
+        arg_ptr[-1] = ' ';  // A name with spaces.
+    }
+    if (NULL != op_ptr && 0 == strcmp(op_ptr, "new")) return false;
+    wlmtk_workspace_t *ws_ptr = _workspace_target(zones_ptr, op_ptr);
+    if (NULL != ws_ptr) _go_to(zones_ptr, ws_ptr, NULL);
+    return NULL != ws_ptr;
+}
+
+/** Commands on monitors: focus|move-window|move-column DIRECTION. */
+static bool _monitor_command(wlmaker_zones_t *zones_ptr, const char *arg_ptr)
+{
+    char op[32] = "", word[32] = "";
+    if (NULL != arg_ptr) sscanf(arg_ptr, "%31s %31s", op, word);
+    int dir = _dir(word);
+    if (0 > dir) return false;
+    if (0 == strcmp(op, "focus")) return _focus_output(zones_ptr, dir);
+    bool column = 0 == strcmp(op, "move-column");
+    if (!column && 0 != strcmp(op, "move-window")) return false;
+    struct wlr_output *o = _focused_output(zones_ptr);
+    if (NULL != o) o = _output_beside(zones_ptr, o, dir, NULL, NULL);
+    return NULL != o && _send(
+        zones_ptr,
+        wlmtk_desktop_get_shown_workspace(zones_ptr->server_ptr->desktop_ptr, o),
+        o, column);
+}
+
 /* == Status as JSON ======================================================= */
 
 /** Reply being written. */
@@ -2824,7 +3156,9 @@ static void _json_workspace(bs_dllist_node_t *dlnode_ptr, void *ud_ptr)
          j->more ? "," : "", number);
     j->more = true;
     _json_str(j, name_ptr);
-    _out(j->out_ptr, j->out_len, ",\"shown\":%s,\"current\":%s",
+    _out(j->out_ptr, j->out_len, ",\"named\":%s,\"shown\":%s,\"current\":%s",
+         wlmaker_dynamic_workspaces_is_named(j->zones_ptr->dynamic_ptr, ws_ptr) ?
+         "true" : "false",
          wlmtk_workspace_shown(ws_ptr) ? "true" : "false",
          wlmtk_desktop_get_current_workspace(
              j->zones_ptr->server_ptr->desktop_ptr) == ws_ptr ?
@@ -3217,7 +3551,17 @@ void wlmaker_zones_command(wlmaker_zones_t *zones_ptr,
             _move(zones_ptr, _dir(arg_ptr));
         }
     } else if (0 == strcmp(buf, "focus") && 0 <= _dir(arg_ptr)) {
-        if (!_scroll_cmd(zones_ptr, "focus", arg_ptr, NULL, 0)) _focus(zones_ptr, _dir(arg_ptr));
+        _focus_step(zones_ptr, arg_ptr);
+    } else if (0 == strcmp(buf, "workspace")) {
+        if (!_workspace_command(zones_ptr, arg_ptr, out_ptr, out_len)) {
+            _out(out_ptr, out_len, "error=área de trabalho ou comando desconhecido, ou nada a "
+                 "fazer: %s\n", NULL != arg_ptr ? arg_ptr : "");
+        }
+    } else if (0 == strcmp(buf, "monitor")) {
+        if (!_monitor_command(zones_ptr, arg_ptr)) {
+            _out(out_ptr, out_len, "error=sem monitor nessa direção ou comando desconhecido: "
+                 "%s\n", NULL != arg_ptr ? arg_ptr : "");
+        }
     } else if (0 == strcmp(buf, "picker")) {
         _picker_open(zones_ptr);
     } else if (0 == strcmp(buf, "undo") || 0 == strcmp(buf, "redo")) {
@@ -3483,14 +3827,18 @@ wlmaker_zones_t *wlmaker_zones_create(wlmaker_server_t *server_ptr)
 
     const wlmaker_scroll_owner_t scroll_owner = {
         .ud_ptr = zones_ptr,
-        .prepare = _rules_run,
+        .prepare = _scroll_prepare,
         .accepts = _scroll_accepts,
         .entered = _scroll_entered,
         .left = _scroll_left
     };
     zones_ptr->scroll_ptr = wlmaker_scroll_create(
         server_ptr, &zones_ptr->cfg, &scroll_owner);
-    if (NULL == zones_ptr->scroll_ptr) {
+    if (NULL != zones_ptr->scroll_ptr) {
+        zones_ptr->dynamic_ptr = wlmaker_dynamic_workspaces_create(
+            server_ptr, &zones_ptr->cfg, zones_ptr->scroll_ptr);
+    }
+    if (NULL == zones_ptr->dynamic_ptr) {
         wlmaker_zones_destroy(zones_ptr);
         return NULL;
     }
@@ -3555,6 +3903,7 @@ void wlmaker_zones_destroy(wlmaker_zones_t *zones_ptr)
 {
     if (NULL == zones_ptr) return;
     // The windows outlive the zones (the server closes the clients later).
+    wlmaker_dynamic_workspaces_destroy(zones_ptr->dynamic_ptr);
     wlmaker_scroll_destroy(zones_ptr->scroll_ptr);
     _picker_close(zones_ptr);
     _wlmaker_zones_overlay_hide(zones_ptr);
