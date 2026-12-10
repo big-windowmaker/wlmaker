@@ -119,6 +119,7 @@ target_sources(wlmaker_lib PRIVATE
   lock_mgr.c
   menu_scroll.c
   root_menu.c
+  scroll.c
   server.c
   task_list.c
   zones.c

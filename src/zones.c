@@ -66,6 +66,7 @@ void wlmaker_zones_command(__UNUSED__ wlmaker_zones_t *zones_ptr,
 
 #include "i18n.h"
 #include "input/manager.h"
+#include "scroll.h"
 #include "server.h"
 #include "toolkit/toolkit.h"
 
@@ -75,7 +76,6 @@ void wlmaker_zones_command(__UNUSED__ wlmaker_zones_t *zones_ptr,
 #include "wz-layout.h"
 #include "wz-theme.h"
 #include "wz-tile.h"
-#include "wz-scroll.h"
 
 /**
  * Translates a text of wmake-zones (names of its built-in layouts and their
@@ -134,12 +134,8 @@ typedef struct {
     int                       fit_cell_w;
     /** See @ref zones_window_t::fit_cell_w. */
     int                       fit_cell_h;
-    /** Scrolling: The window is in a strip. */
+    /** The window takes part in the scrolling. */
     bool                      scrolled;
-    /** Scrolling: Out of the view, parked beyond every output. */
-    bool                      parked;
-    /** Scrolling: Index of its strip in @ref wlmaker_zones_t::ssets. */
-    int                       sset;
     /** Free mode (Zones or off) memory: Whether it holds a box. */
     bool                      has_free;
     /** Its box (with decorations) when the free mode was left. */
@@ -148,31 +144,7 @@ typedef struct {
     int                       free_zone;
     /** Whether it was maximized then. */
     bool                      free_max;
-    /** Back-link, for the listener. */
-    struct _wlmaker_zones_t   *zones_ptr;
-    /** Listener for @ref wlmtk_window_events_t::set_activated. */
-    struct wl_listener        activated_listener;
-    /** Whether `activated_listener` is connected. */
-    bool                      activated_connected;
 } zones_window_t;
-
-/** Scrolling strip: One output on one workspace. */
-typedef struct {
-    /** Whether the slot is in use. */
-    bool                      used;
-    /** Output name. */
-    char                      output[64];
-    /** Workspace, from 1. */
-    int                       workspace;
-    /** The columns. Window IDs are window pointers. */
-    wz_scroll                 s;
-    /** The user scrolled without moving the focus. */
-    bool                      keep_view;
-    /** Hidden columns on the left (dock app, status). */
-    int                       nleft;
-    /** Hidden columns on the right. */
-    int                       nright;
-} zones_sset_t;
 
 /** Tiling set: One output on one workspace. */
 typedef struct {
@@ -189,7 +161,7 @@ typedef struct {
 } zones_tset_t;
 
 /** What the overlay shows. */
-enum { OV_ZONES = 0, OV_TILE, OV_PICKER, OV_PREVIEW };
+enum { OV_ZONES = 0, OV_TILE, OV_PICKER, OV_PREVIEW, OV_DROP };
 
 /** State of the zones. */
 struct zones_conn;
@@ -299,8 +271,10 @@ struct _wlmaker_zones_t {
     long                      order_seq;
     /** Tiling sets. */
     zones_tset_t              tsets[TSETS_MAX];
-    /** Scrolling strips. */
-    zones_sset_t              ssets[TSETS_MAX];
+    /** The scrolling. */
+    wlmaker_scroll_t          *scroll_ptr;
+    /** What was wrong in the configuration file, NULL if nothing was. */
+    char                      *cfg_problem_ptr;
     /** Undo and redo. */
     wz_history                history;
     /** Window whose interactive resize ended, read when the timer fires. */
@@ -349,10 +323,6 @@ static void _wlmaker_zones_tile_mark(wlmaker_zones_t *zones_ptr);
 static int _wlmaker_zones_tile_run(void *data_ptr);
 static void _picker_close(wlmaker_zones_t *zones_ptr);
 static void _drag_update(wlmaker_zones_t *zones_ptr);
-static void _scroll_drop(wlmaker_zones_t *zones_ptr, zones_window_t *w, double px);
-static void _scroll_user_resize(wlmaker_zones_t *zones_ptr, zones_window_t *w);
-static bool _scroll_cmd(wlmaker_zones_t *zones_ptr, const char *op, const char *arg,
-                        char *out_ptr, size_t out_len);
 static void _wlmaker_zones_apply_drag_modifier(wlmaker_zones_t *zones_ptr,
                                                wlmtk_window_t *window_ptr);
 static bool _free_restore(zones_window_t *w);
@@ -396,8 +366,8 @@ static zones_window_t *_win(wlmaker_zones_t *zones_ptr,
     }
     if (!create || NULL == free_ptr) return NULL;
     *free_ptr = (zones_window_t){
-        .window_ptr = window_ptr, .zone = -1, .sset = -1, .free_zone = -1,
-        .zones_ptr = zones_ptr, .order = ++zones_ptr->order_seq };
+        .window_ptr = window_ptr, .zone = -1, .free_zone = -1,
+        .order = ++zones_ptr->order_seq };
     return free_ptr;
 }
 
@@ -493,13 +463,13 @@ static int _zones_for(wlmaker_zones_t *zones_ptr,
                                       out_ptr, names_ptr) : 0;
 }
 
-/** @return Whether zones may place the window (not a dialog, no rule). */
+/** @return Whether zones may place the window (no dialog, rule or strip). */
 static bool _snappable(wlmaker_zones_t *zones_ptr, wlmtk_window_t *window_ptr)
 {
     if (NULL == window_ptr || wlmtk_window_is_fullscreen(window_ptr) ||
         wlmtk_window_is_dialog(window_ptr)) return false;
     zones_window_t *w = _win(zones_ptr, window_ptr, false);
-    return NULL == w || !w->rule_ignore;
+    return NULL == w || (!w->rule_ignore && !w->scrolled);
 }
 
 /** Snaps the window to a box (layout coordinates, with decorations). */
@@ -512,7 +482,7 @@ static void _sync_tiled(zones_window_t *w)
     if (NULL == w || NULL == w->window_ptr) return;
     wlmtk_window_set_tiled_edges(
         w->window_ptr,
-        (w->tiled || 0 <= w->zone) ?
+        (w->tiled || w->scrolled || 0 <= w->zone) ?
         (WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT) : 0);
 }
 
@@ -533,6 +503,15 @@ static void _snap(wlmaker_zones_t *zones_ptr,
         .x = target.x, .y = target.y,
         .width = target.w, .height = target.h };
     wlmtk_window_request_bounding_box(window_ptr, &box);
+}
+
+/** Remembers and logs what is wrong in the configuration (NULL: Nothing). */
+static void _config_problem(wlmaker_zones_t *zones_ptr, const char *problem_ptr)
+{
+    _set_str(&zones_ptr->cfg_problem_ptr, problem_ptr);
+    if (NULL != problem_ptr) {
+        bs_log(BS_ERROR, "zones: %s: %s", zones_ptr->cfg_path_ptr, problem_ptr);
+    }
 }
 
 /** Saves a key of the shared configuration file. */
@@ -920,6 +899,7 @@ static void _draw_zone(wlmaker_zones_t *zones_ptr, cairo_t *cr,
     cairo_rectangle(cr, x, y, r.w, r.h);
     cairo_fill(cr);
     _bevel(cr, x, y, r.w, r.h, hl ? 3 : 2, 0.85);
+    if (OV_DROP == zones_ptr->ov_mode) return;
 
     int m = BS_MIN(r.w, r.h);
     int s = BS_MAX(28, BS_MIN(64, m / 4));
@@ -1456,6 +1436,9 @@ static void _wlmaker_zones_handle_move_begin(struct wl_listener *listener_ptr,
     bool tiled = NULL != w && (w->tiled || w->scrolled);
     if (!zones_ptr->cfg.zones && !tiled) return;
     if (!tiled && !_snappable(zones_ptr, ev->window_ptr)) return;
+    if (NULL != w && w->scrolled) {
+        wlmaker_scroll_drag_begin(zones_ptr->scroll_ptr, ev->window_ptr);
+    }
     zones_ptr->drag_window_ptr = ev->window_ptr;
     zones_ptr->drag_start = wlmtk_window_get_bounding_box(ev->window_ptr);
     zones_ptr->drag_x = ev->x;
@@ -1517,8 +1500,18 @@ void _drag_update(wlmaker_zones_t *zones_ptr)
     struct wlr_box g = _output_box(zones_ptr, output_ptr);
     zones_window_t *w = _win(zones_ptr, window_ptr, false);
     if (NULL != w && w->scrolled) {
-        // In a strip, dropping only reorders the columns: No zones.
-        _wlmaker_zones_overlay_hide(zones_ptr);
+        // In a strip: Shows the place it would take among the columns.
+        wz_rect target;
+        output_ptr = wlmaker_scroll_drag_motion(
+            zones_ptr->scroll_ptr, px, py, &target);
+        if (NULL == output_ptr) {
+            _wlmaker_zones_overlay_hide(zones_ptr);
+        } else if (output_ptr != zones_ptr->overlay_output_ptr ||
+                   0 != memcmp(&target, &zones_ptr->target, sizeof(target))) {
+            _wlmaker_zones_overlay_set(
+                zones_ptr, output_ptr, &target, NULL, 1, OV_DROP);
+            zones_ptr->target = target;
+        }
         return;
     }
     bool tile_mode = NULL != w && w->tiled && _autotile_on(zones_ptr, output_ptr);
@@ -1707,7 +1700,9 @@ static void _wlmaker_zones_handle_move_end(struct wl_listener *listener_ptr,
     if (zones_ptr->cancelled) {
         _wlmaker_zones_overlay_hide(zones_ptr);
         if (NULL != w && (w->tiled || w->scrolled)) {
-            if (w->scrolled) memset(&w->expect, 0, sizeof(w->expect));
+            if (w->scrolled) {
+                wlmaker_scroll_drag_end(zones_ptr->scroll_ptr, 0, 0, true);
+            }
             _wlmaker_zones_tile_mark(zones_ptr);
         } else {
             wlmtk_window_request_bounding_box(window_ptr, &zones_ptr->drag_start);
@@ -1718,7 +1713,7 @@ static void _wlmaker_zones_handle_move_end(struct wl_listener *listener_ptr,
     if (NULL != w && w->scrolled) {
         _wlmaker_zones_overlay_hide(zones_ptr);
         _drag_layout_clear(zones_ptr);
-        _scroll_drop(zones_ptr, w, ev->x);
+        wlmaker_scroll_drag_end(zones_ptr->scroll_ptr, ev->x, ev->y, false);
         return;
     }
     if (NULL != w && w->tiled) {
@@ -1911,6 +1906,12 @@ static void _apply_rules(wlmaker_zones_t *zones_ptr, zones_window_t *w)
         struct wlr_output_layout_output *lo;
         wl_list_for_each(lo, &zones_ptr->server_ptr->wlr_output_layout_ptr->outputs, link) {
             if (0 == strcmp(lo->output->name, r->monitor) && lo->output != o) {
+                wlmtk_workspace_t *ws_ptr = wlmtk_desktop_get_shown_workspace(
+                    zones_ptr->server_ptr->desktop_ptr, lo->output);
+                if (NULL != ws_ptr &&
+                    NULL != wlmtk_workspace_get_wlr_output(ws_ptr)) {
+                    wlmtk_workspace_transfer_window(window_ptr, ws_ptr);
+                }
                 _move_to_output(zones_ptr, window_ptr, lo->output);
                 o = lo->output;
             }
@@ -2032,40 +2033,6 @@ static void _wlmaker_zones_apply_drag_modifier(wlmaker_zones_t *zones_ptr,
 
 /* == Scrolling and the memory of the free mode ============================ */
 
-/** @return the output named `name_ptr`, NULL if it is gone. */
-static struct wlr_output *_output_named(wlmaker_zones_t *zones_ptr,
-                                        const char *name_ptr)
-{
-    struct wlr_output_layout_output *lo;
-    wl_list_for_each(lo, &zones_ptr->server_ptr->wlr_output_layout_ptr->outputs, link) {
-        if (0 == strcmp(lo->output->name, name_ptr)) return lo->output;
-    }
-    return NULL;
-}
-
-/** @return the strip of the output and workspace. */
-static zones_sset_t *_sset(wlmaker_zones_t *zones_ptr,
-                           const char *output_ptr, int ws, bool create)
-{
-    for (int i = 0; i < TSETS_MAX; ++i) {
-        zones_sset_t *s = &zones_ptr->ssets[i];
-        if (s->used && s->workspace == ws && 0 == strcmp(s->output, output_ptr)) return s;
-    }
-    if (!create) return NULL;
-    for (int i = 0; i < TSETS_MAX; ++i) {
-        zones_sset_t *s = &zones_ptr->ssets[i];
-        if (s->used) continue;
-        wz_scroll_free(&s->s);
-        memset(s, 0, sizeof(*s));
-        wz_scroll_init(&s->s);
-        s->used = true;
-        snprintf(s->output, sizeof(s->output), "%s", output_ptr);
-        s->workspace = ws;
-        return s;
-    }
-    return NULL;
-}
-
 /** Remembers how the window is in the free mode (Zones or off). */
 static void _free_save(zones_window_t *w)
 {
@@ -2093,330 +2060,85 @@ static bool _free_restore(zones_window_t *w)
     return true;
 }
 
-/** @return the output of a window in a strip (its strip's, if still there). */
-static struct wlr_output *_scroll_output(wlmaker_zones_t *zones_ptr,
-                                         zones_window_t *w)
+/** Implements @ref wlmaker_scroll_owner_t::accepts. */
+static bool _scroll_accepts(void *ud_ptr, wlmtk_window_t *window_ptr)
 {
-    if (w->scrolled && 0 <= w->sset && zones_ptr->ssets[w->sset].used) {
-        struct wlr_output *o = _output_named(zones_ptr, zones_ptr->ssets[w->sset].output);
-        if (NULL != o) return o;
-    }
-    if (w->parked) return wlmaker_server_get_output_at_cursor(zones_ptr->server_ptr);
-    return wlmtk_window_get_wlr_output(w->window_ptr);
+    return _tileable(ud_ptr, window_ptr);
 }
 
-/** Takes the window out of its strip; back to the free mode if `restore`. */
-static void _unscroll(wlmaker_zones_t *zones_ptr, zones_window_t *w, bool restore)
+/** Implements @ref wlmaker_scroll_owner_t::entered. */
+static void _scroll_entered(void *ud_ptr, wlmtk_window_t *window_ptr)
 {
-    if (restore && !_free_restore(w) && w->parked) {
-        // Opened while scrolling: Back on its output, centered.
-        struct wlr_output *o = _scroll_output(zones_ptr, w);
-        struct wlr_box u = wlmtk_desktop_get_usable_area(
-            zones_ptr->server_ptr->desktop_ptr, o);
-        struct wlr_box b = wlmtk_window_get_bounding_box(w->window_ptr);
-        b.width = BS_MIN(b.width, u.width);
-        b.height = BS_MIN(b.height, u.height);
-        b.x = u.x + (u.width - b.width) / 2;
-        b.y = u.y + (u.height - b.height) / 2;
-        wlmtk_window_request_bounding_box(w->window_ptr, &b);
+    wlmaker_zones_t *zones_ptr = ud_ptr;
+    zones_window_t *w = _win(zones_ptr, window_ptr, true);
+    if (NULL == w) return;
+    if (w->tiled) {
+        // From the tiling: The free memory was kept when it began.
+        w->tiled = false;
+        memset(&w->expect, 0, sizeof(w->expect));
+        _tsets_forget(zones_ptr, window_ptr);
+    } else {
+        _free_save(w);
     }
+    w->zone = -1;
+    w->scrolled = true;
+    _sync_tiled(w);
+}
+
+/** Implements @ref wlmaker_scroll_owner_t::left. */
+static void _scroll_left(
+    void *ud_ptr, wlmtk_window_t *window_ptr, bool restore)
+{
+    zones_window_t *w = _win(ud_ptr, window_ptr, false);
+    if (NULL == w) return;
     w->scrolled = false;
-    w->parked = false;
-    w->sset = -1;
-    memset(&w->expect, 0, sizeof(w->expect));
-}
-
-/** @return whether any window is in a strip. */
-static bool _scroll_any(wlmaker_zones_t *zones_ptr)
-{
-    for (int i = 0; i < WINDOWS_MAX; ++i) {
-        if (NULL != zones_ptr->windows[i].window_ptr &&
-            zones_ptr->windows[i].scrolled) return true;
+    if (restore && !_free_restore(w)) {
+        wlmtk_workspace_confine_within(
+            wlmtk_window_get_workspace(window_ptr), window_ptr);
     }
-    return false;
+    _sync_tiled(w);
 }
 
 /**
- * Leaves the scrolling. A window stays for the tiling only on an output
- * where the tiling is on (`to_tiling`); elsewhere it goes back to the free
- * memory (it would stay parked off screen otherwise).
- */
-static void _scroll_leave(wlmaker_zones_t *zones_ptr, bool to_tiling)
-{
-    for (int i = 0; i < WINDOWS_MAX; ++i) {
-        zones_window_t *w = &zones_ptr->windows[i];
-        if (NULL == w->window_ptr || !w->scrolled) continue;
-        struct wlr_output *o = _scroll_output(zones_ptr, w);
-        bool tiles = to_tiling && NULL != o && _autotile_on(zones_ptr, o);
-        _unscroll(zones_ptr, w, !tiles);
-    }
-}
-
-/** Sorts by the horizontal center on screen, then by the tiling order. */
-static int _by_center_x(const void *a, const void *b)
-{
-    const zones_window_t *x = *(zones_window_t *const *)a;
-    const zones_window_t *y = *(zones_window_t *const *)b;
-    struct wlr_box bx = wlmtk_window_get_bounding_box(x->window_ptr);
-    struct wlr_box by = wlmtk_window_get_bounding_box(y->window_ptr);
-    int cx = bx.x + bx.width / 2, cy = by.x + by.width / 2;
-    if (cx != cy) return cx < cy ? -1 : 1;
-    return x->order < y->order ? -1 : x->order > y->order;
-}
-
-/** Lays out the strips of the current workspace. */
-static void _scroll_run(wlmaker_zones_t *zones_ptr)
-{
-    wlmtk_workspace_t *ws_ptr = wlmtk_desktop_get_current_workspace(
-        zones_ptr->server_ptr->desktop_ptr);
-    if (NULL == ws_ptr) return;
-    int wsn = _workspace_number(zones_ptr);
-    const wz_scroll_params *p = &zones_ptr->cfg.scroll_p;
-    struct wlr_box lb;
-    wlr_output_layout_get_box(zones_ptr->server_ptr->wlr_output_layout_ptr, NULL, &lb);
-    int park_x = lb.x + lb.width + 256;
-    bs_dllist_t *list_ptr = wlmtk_workspace_get_windows_dllist(ws_ptr);
-    wlmtk_window_t *active_ptr = wlmtk_workspace_get_activated_window(ws_ptr);
-
-    struct wlr_output_layout_output *lo;
-    wl_list_for_each(lo, &zones_ptr->server_ptr->wlr_output_layout_ptr->outputs, link) {
-        struct wlr_output *o = lo->output;
-        zones_window_t *set[WINDOWS_MAX];
-        int n = 0;
-        for (bs_dllist_node_t *d = list_ptr->head_ptr; NULL != d; d = d->next_ptr) {
-            wlmtk_window_t *window_ptr = wlmtk_window_from_dlnode(d);
-            zones_window_t *w = _win(zones_ptr, window_ptr, true);
-            if (NULL == w || !_tileable(zones_ptr, window_ptr)) continue;
-            if (_scroll_output(zones_ptr, w) != o || n >= WINDOWS_MAX) continue;
-            set[n++] = w;
-        }
-        zones_sset_t *s = _sset(zones_ptr, o->name, wsn, 0 < n);
-        if (NULL == s) continue;
-        struct wlr_box u = wlmtk_desktop_get_usable_area(
-            zones_ptr->server_ptr->desktop_ptr, o);
-        wz_rect area = { u.x, u.y, u.width, u.height };
-        int width = wz_scroll_default_width(p, area.w);
-        if (0 == s->s.ncol && 1 < n) {
-            // Entering: Columns in the order on screen, each as wide as the
-            // window was (up to the area).
-            qsort(set, (size_t)n, sizeof(set[0]), _by_center_x);
-            for (int i = 0; i < n; ++i) {
-                struct wlr_box b = wlmtk_window_get_bounding_box(set[i]->window_ptr);
-                int cw = b.width < area.w - 2 * p->gap_out ? b.width : width;
-                wz_scroll_insert(&s->s, (long)(uintptr_t)set[i]->window_ptr, cw,
-                                 WZ_SCROLL_INSERT_COLUMN);
-            }
-        } else {
-            qsort(set, (size_t)n, sizeof(set[0]), _by_order);
-            long ids[WINDOWS_MAX];
-            for (int i = 0; i < n; ++i) ids[i] = (long)(uintptr_t)set[i]->window_ptr;
-            // A window that enters the strip takes the focus: the view
-            // follows it again, even after a scroll without focus.
-            for (int i = 0; i < n; ++i) {
-                if (!wz_scroll_has(&s->s, ids[i])) s->keep_view = false;
-            }
-            wz_scroll_sync(&s->s, ids, n, width, p->insert);
-        }
-        if (0 == s->s.ncol) {
-            // Empty strip: Its slot is free again.
-            s->used = false;
-            continue;
-        }
-        if (NULL != active_ptr && !s->keep_view) {
-            wz_scroll_activate(&s->s, (long)(uintptr_t)active_ptr);
-        }
-        long ids[WINDOWS_MAX];
-        wz_rect rects[WINDOWS_MAX];
-        int vis[WINDOWS_MAX];
-        int k = wz_scroll_layout(&s->s, p, area, s->keep_view, ids, rects, vis,
-                                 WINDOWS_MAX, &s->nleft, &s->nright);
-        for (int i = 0; i < k; ++i) {
-            zones_window_t *w = _win(zones_ptr, (wlmtk_window_t *)(uintptr_t)ids[i], false);
-            if (NULL == w) continue;
-            if (!w->scrolled && !w->tiled) _free_save(w);
-            if (w->tiled) {
-                // From the tiling: The free memory was kept when it began.
-                w->tiled = false;
-                _tsets_forget(zones_ptr, w->window_ptr);
-            }
-            w->scrolled = true;
-            w->sset = (int)(s - zones_ptr->ssets);
-            w->zone = -1;
-            _sync_tiled(w);
-            struct wlr_box box = { vis[i] ? rects[i].x : park_x, rects[i].y,
-                                   rects[i].w, rects[i].h };
-            w->parked = !vis[i];
-            if (0 != memcmp(&box, &w->expect, sizeof(box))) {
-                w->expect = box;
-                if (wlmtk_window_is_maximized(w->window_ptr)) {
-                    wlmtk_window_request_maximized(w->window_ptr, false);
-                }
-                wlmtk_window_request_bounding_box(w->window_ptr, &box);
-            }
-        }
-    }
-    // Who left a strip (minimized, fullscreen, floating) leaves the
-    // scrolling; taken out by the user, it goes back to the free memory.
-    for (int i = 0; i < WINDOWS_MAX; ++i) {
-        zones_window_t *w = &zones_ptr->windows[i];
-        if (NULL == w->window_ptr || !w->scrolled) continue;
-        if (wlmtk_window_get_workspace(w->window_ptr) != ws_ptr) continue;
-        bool member = 0 <= w->sset && zones_ptr->ssets[w->sset].used &&
-            wz_scroll_has(&zones_ptr->ssets[w->sset].s, (long)(uintptr_t)w->window_ptr) &&
-            _tileable(zones_ptr, w->window_ptr);
-        if (!member) _unscroll(zones_ptr, w, w->user_float || w->parked);
-    }
-}
-
-
-/** Dropped a window of a strip: Between the columns under the pointer. */
-static void _scroll_drop(wlmaker_zones_t *zones_ptr, zones_window_t *w, double px)
-{
-    if (0 > w->sset || !zones_ptr->ssets[w->sset].used) {
-        _wlmaker_zones_tile_mark(zones_ptr);
-        return;
-    }
-    zones_sset_t *s = &zones_ptr->ssets[w->sset];
-    struct wlr_output *o = _scroll_output(zones_ptr, w);
-    struct wlr_box u = wlmtk_desktop_get_usable_area(zones_ptr->server_ptr->desktop_ptr, o);
-    wz_rect area = { u.x, u.y, u.width, u.height };
-    wz_scroll tmp;
-    wz_scroll_init(&tmp);
-    wz_scroll_copy(&tmp, &s->s);
-    long ids[WINDOWS_MAX];
-    wz_rect rects[WINDOWS_MAX];
-    int vis[WINDOWS_MAX];
-    int k = wz_scroll_layout(&tmp, &zones_ptr->cfg.scroll_p, area, 1, ids, rects, vis,
-                             WINDOWS_MAX, NULL, NULL);
-    wz_scroll_free(&tmp);
-    int at = -1, last = -1;
-    for (int i = 0; i < k && 0 > at; ++i) {
-        if (!vis[i] || ids[i] == (long)(uintptr_t)w->window_ptr) continue;
-        int c = wz_scroll_find(&s->s, ids[i], NULL);
-        last = c;
-        if (px < rects[i].x + rects[i].w / 2) at = c;
-    }
-    if (0 > at) at = 0 <= last ? last + 1 : s->s.ncol;
-    s->keep_view = false;
-    wz_scroll_move_to(&s->s, (long)(uintptr_t)w->window_ptr, at);
-    memset(&w->expect, 0, sizeof(w->expect));  // Back to its column anyway.
-    _wlmaker_zones_tile_mark(zones_ptr);
-}
-
-/** A window of a strip was resized by the user: Its column takes the width. */
-static void _scroll_user_resize(wlmaker_zones_t *zones_ptr, zones_window_t *w)
-{
-    if (0 > w->sset || !zones_ptr->ssets[w->sset].used) return;
-    zones_sset_t *s = &zones_ptr->ssets[w->sset];
-    struct wlr_box b = wlmtk_window_get_bounding_box(w->window_ptr);
-    if (wz_scroll_activate(&s->s, (long)(uintptr_t)w->window_ptr)) {
-        wz_scroll_set_width(&s->s, b.width);
-    }
-    memset(&w->expect, 0, sizeof(w->expect));
-    _wlmaker_zones_tile_mark(zones_ptr);
-}
-
-/** Direction from a word; -1 if none. */
-static int _sdir(const char *s)
-{
-    if (NULL == s) return -1;
-    return 0 == strcmp(s, "left") ? WZ_LEFT : 0 == strcmp(s, "right") ? WZ_RIGHT
-        : 0 == strcmp(s, "up") ? WZ_UP : 0 == strcmp(s, "down") ? WZ_DOWN : -1;
-}
-
-/**
- * Scrolling commands on the strip of the active window (focus, move,
- * consume, expel, center, width, view). @return false if the active window
- * is not in a strip (the command is not for the scrolling).
+ * Runs a command on the strip of the active window.
+ *
+ * @return false if there is no such strip or command.
  */
 static bool _scroll_cmd(wlmaker_zones_t *zones_ptr, const char *op, const char *arg,
                         char *out_ptr, size_t out_len)
 {
-    if (!zones_ptr->cfg.scroll) return false;
-    wlmtk_window_t *window_ptr = wlmtk_workspace_get_activated_window(
-        wlmtk_desktop_get_current_workspace(zones_ptr->server_ptr->desktop_ptr));
-    zones_window_t *w = _win(zones_ptr, window_ptr, false);
-    if (NULL == w || !w->scrolled || 0 > w->sset || !zones_ptr->ssets[w->sset].used) {
+    switch (wlmaker_scroll_command(zones_ptr->scroll_ptr, op, arg)) {
+    case WLMAKER_SCROLL_OK:
+        _out(out_ptr, out_len, "scroll=ok\n");
+        return true;
+    case WLMAKER_SCROLL_UNCHANGED:
+        _out(out_ptr, out_len, "scroll=unchanged\n");
+        return true;
+    default:
         return false;
     }
-    zones_sset_t *s = &zones_ptr->ssets[w->sset];
-    struct wlr_output *o = _scroll_output(zones_ptr, w);
-    struct wlr_box u = wlmtk_desktop_get_usable_area(zones_ptr->server_ptr->desktop_ptr, o);
-    wz_rect area = { u.x, u.y, u.width, u.height };
-    const wz_scroll_params *p = &zones_ptr->cfg.scroll_p;
-    int width = wz_scroll_default_width(p, area.w);
-    bool changed = false, refocus = false;
-    s->keep_view = false;
-    if (0 == strcmp(op, "focus")) {
-        if (NULL != arg && 0 == strcmp(arg, "first")) {
-            changed = wz_scroll_focus_first(&s->s);
-        } else if (NULL != arg && 0 == strcmp(arg, "last")) {
-            changed = wz_scroll_focus_last(&s->s);
-        } else {
-            changed = 0 <= _sdir(arg) && wz_scroll_focus(&s->s, _sdir(arg));
-        }
-        refocus = changed;
-    } else if (0 == strcmp(op, "move")) {
-        changed = 0 <= _sdir(arg) && wz_scroll_move(&s->s, _sdir(arg), width);
-    } else if (0 == strcmp(op, "consume")) {
-        changed = wz_scroll_consume(
-            &s->s, NULL != arg && 0 == strcmp(arg, "right") ? WZ_RIGHT : WZ_LEFT);
-    } else if (0 == strcmp(op, "expel")) {
-        changed = wz_scroll_expel(&s->s, width);
-    } else if (0 == strcmp(op, "center")) {
-        wz_scroll_center(&s->s, p, area);
-        s->keep_view = true;
-        changed = true;
-    } else if (0 == strcmp(op, "width")) {
-        if (NULL != arg && (0 == strcmp(arg, "+") || 0 == strcmp(arg, "next"))) {
-            wz_scroll_cycle_width(&s->s, p, area.w, 1);
-        } else if (NULL != arg && (0 == strcmp(arg, "-") || 0 == strcmp(arg, "prev"))) {
-            wz_scroll_cycle_width(&s->s, p, area.w, -1);
-        } else if (NULL != arg && NULL != strchr(arg, '%')) {
-            wz_scroll_params q = *p;
-            q.width_pct = atoi(arg);
-            if (10 <= q.width_pct && 100 >= q.width_pct) {
-                wz_scroll_set_width(&s->s, wz_scroll_default_width(&q, area.w));
-            }
-        } else if (NULL != arg && 0 < atoi(arg)) {
-            wz_scroll_set_width(&s->s, atoi(arg));
-        }
-        changed = true;
-    } else if (0 == strcmp(op, "view")) {
-        wz_scroll_view(&s->s, NULL != arg && 0 == strcmp(arg, "left") ? -1 : 1);
-        s->keep_view = true;
-        changed = true;
-    } else {
-        return false;
-    }
-    if (refocus) {
-        wlmtk_window_t *t2 = (wlmtk_window_t *)(uintptr_t)wz_scroll_active_id(&s->s);
-        if (NULL != t2) {
-            wlmtk_workspace_t *ws_ptr = wlmtk_window_get_workspace(t2);
-            wlmtk_workspace_activate_window(ws_ptr, t2);
-            wlmtk_workspace_raise_window(ws_ptr, t2);
-        }
-    }
-    if (changed) _wlmaker_zones_tile_mark(zones_ptr);
-    _out(out_ptr, out_len, "scroll=%s\n", changed ? "ok" : "unchanged");
-    return true;
 }
 
-/** A window was activated: Its strip scrolls to show it. */
-static void _wlmaker_zones_handle_activated(struct wl_listener *listener_ptr,
-                                            __UNUSED__ void *data_ptr)
+/** Applies the rules to the windows of the current workspace. */
+static void _rules_run(void *ud_ptr)
 {
-    zones_window_t *w = BS_CONTAINER_OF(listener_ptr, zones_window_t, activated_listener);
-    wlmaker_zones_t *zones_ptr = w->zones_ptr;
-    if (NULL == zones_ptr || NULL == w->window_ptr || !zones_ptr->cfg.scroll) return;
-    if (!w->scrolled || 0 > w->sset || !wlmtk_window_is_activated(w->window_ptr)) return;
-    zones_sset_t *s = &zones_ptr->ssets[w->sset];
-    s->keep_view = false;
-    long before = wz_scroll_active_id(&s->s);
-    if (wz_scroll_activate(&s->s, (long)(uintptr_t)w->window_ptr) &&
-        (before != (long)(uintptr_t)w->window_ptr || w->parked)) {
-        _wlmaker_zones_tile_mark(zones_ptr);
+    wlmaker_zones_t *zones_ptr = ud_ptr;
+    wlmtk_workspace_t *ws_ptr = wlmtk_desktop_get_current_workspace(
+        zones_ptr->server_ptr->desktop_ptr);
+    if (NULL == ws_ptr || !zones_ptr->cfg.rules_enabled ||
+        0 >= zones_ptr->cfg.nrules) return;
+    bs_dllist_node_t *d = wlmtk_workspace_get_windows_dllist(ws_ptr)->head_ptr;
+    while (NULL != d) {
+        zones_window_t *w = _win(zones_ptr, wlmtk_window_from_dlnode(d), true);
+        d = d->next_ptr;
+        if (NULL != w && !w->rule_done) _apply_rules(zones_ptr, w);
     }
+}
+
+/** Implements the `keep` argument of @ref wlmaker_scroll_leave. */
+static bool _keep_for_tiling(void *ud_ptr, struct wlr_output *wlr_output_ptr)
+{
+    return _autotile_on(ud_ptr, wlr_output_ptr);
 }
 
 int _wlmaker_zones_tile_run(void *data_ptr)
@@ -2427,28 +2149,17 @@ int _wlmaker_zones_tile_run(void *data_ptr)
     if (NULL == ws_ptr) return 0;
     int wsn = _workspace_number(zones_ptr);
 
-    bs_dllist_t *list_ptr = wlmtk_workspace_get_windows_dllist(ws_ptr);
-    if (zones_ptr->cfg.rules_enabled && 0 < zones_ptr->cfg.nrules) {
-        for (bs_dllist_node_t *d = list_ptr->head_ptr; NULL != d; d = d->next_ptr) {
-            zones_window_t *w = _win(zones_ptr, wlmtk_window_from_dlnode(d), true);
-            if (NULL != w && !w->rule_done) _apply_rules(zones_ptr, w);
-        }
-    }
     if (zones_ptr->cfg.scroll) {
-        _scroll_run(zones_ptr);
+        wlmaker_scroll_enter(zones_ptr->scroll_ptr);
+        wlmaker_scroll_mark(zones_ptr->scroll_ptr);
         return 0;
     }
-    if (_scroll_any(zones_ptr)) {
-        // Leaving the scrolling: To the tiling, the windows stay for it; to
-        // Zones or off, back to the free memory.
-        bool any = false;
-        struct wlr_output_layout_output *lo;
-        wl_list_for_each(lo, &zones_ptr->server_ptr->wlr_output_layout_ptr->outputs, link) {
-            any |= _autotile_on(zones_ptr, lo->output);
-        }
-        _scroll_leave(zones_ptr, any);
-    }
+    // To the tiling, the windows stay for it. To Zones or off, they go back
+    // to how they were there.
+    wlmaker_scroll_leave(zones_ptr->scroll_ptr, _keep_for_tiling);
+    _rules_run(zones_ptr);
 
+    bs_dllist_t *list_ptr = wlmtk_workspace_get_windows_dllist(ws_ptr);
     zones_window_t *members[WINDOWS_MAX];
     struct wlr_output *outs[WINDOWS_MAX];
     int n = 0;
@@ -2590,7 +2301,7 @@ int _wlmaker_zones_tile_run(void *data_ptr)
             zones_window_t *w = set[j];
             if (!w->tiled) {
                 // Memory of the free mode (Zones or off), when entering.
-                if (!w->scrolled && !w->has_free) _free_save(w);
+                if (!w->has_free) _free_save(w);
                 if (!w->has_restore) {
                     w->restore = wlmtk_window_get_bounding_box(w->window_ptr);
                     w->has_restore = true;
@@ -2611,7 +2322,10 @@ int _wlmaker_zones_tile_run(void *data_ptr)
 /** Schedules a relayout (coalesces bursts of events). */
 void _wlmaker_zones_tile_mark(wlmaker_zones_t *zones_ptr)
 {
-    if (NULL != zones_ptr->tile_timer_ptr) {
+    if (zones_ptr->cfg.scroll &&
+        wlmaker_scroll_active(zones_ptr->scroll_ptr)) {
+        wlmaker_scroll_mark(zones_ptr->scroll_ptr);
+    } else if (NULL != zones_ptr->tile_timer_ptr) {
         wl_event_source_timer_update(zones_ptr->tile_timer_ptr, 40);
     }
 }
@@ -2623,7 +2337,7 @@ static int _wlmaker_zones_resize_done(void *data_ptr)
     zones_window_t *w = _win(zones_ptr, zones_ptr->resized_window_ptr, false);
     zones_ptr->resized_window_ptr = NULL;
     if (NULL != w && w->scrolled) {
-        _scroll_user_resize(zones_ptr, w);
+        wlmaker_scroll_resized(zones_ptr->scroll_ptr, w->window_ptr);
         return 0;
     }
     if (NULL == w || !w->tiled) return 0;
@@ -2708,14 +2422,7 @@ static void _wlmaker_zones_handle_window_mapped(
     wlmaker_zones_t *zones_ptr = BS_CONTAINER_OF(
         listener_ptr, wlmaker_zones_t, window_mapped_listener);
     // Remembered from the start: The tiling order follows the mapping order.
-    zones_window_t *w = _win(zones_ptr, data_ptr, true);
-    if (NULL != w && !w->activated_connected) {
-        w->zones_ptr = zones_ptr;
-        wlmtk_util_connect_listener_signal(
-            &wlmtk_window_events(w->window_ptr)->set_activated,
-            &w->activated_listener, _wlmaker_zones_handle_activated);
-        w->activated_connected = true;
-    }
+    _win(zones_ptr, data_ptr, true);
     _wlmaker_zones_apply_drag_modifier(zones_ptr, data_ptr);
     _wlmaker_zones_tile_mark(zones_ptr);
 }
@@ -2727,12 +2434,6 @@ static void _wlmaker_zones_handle_window_unmapped(
     wlmaker_zones_t *zones_ptr = BS_CONTAINER_OF(
         listener_ptr, wlmaker_zones_t, window_unmapped_listener);
     zones_window_t *w = _win(zones_ptr, data_ptr, false);
-    // A window moved to another workspace is unmapped too; it is mapped
-    // again right away and starts over (as a new window would).
-    if (NULL != w && w->activated_connected) {
-        wlmtk_util_disconnect_listener(&w->activated_listener);
-        w->activated_connected = false;
-    }
     if (NULL != w) w->window_ptr = NULL;
     _tsets_forget(zones_ptr, data_ptr);
     wz_history_forget(&zones_ptr->history, (uintptr_t)data_ptr);
@@ -2767,6 +2468,7 @@ static void _wlmaker_zones_handle_output_layout_change(
         listener_ptr, wlmaker_zones_t, output_layout_change_listener);
     _picker_close(zones_ptr);
     _wlmaker_zones_overlay_hide(zones_ptr);
+    wlmaker_scroll_outputs_changed(zones_ptr->scroll_ptr);
     _wlmaker_zones_tile_mark(zones_ptr);
 }
 
@@ -2901,6 +2603,9 @@ static void _focus(wlmaker_zones_t *zones_ptr, int dir)
         wlmtk_window_t *c = wlmtk_window_from_dlnode(d);
         if (c == active_ptr || wlmtk_window_is_minimized(c)) continue;
         if (only_output && wlmtk_window_get_wlr_output(c) != o) continue;
+        bool visible;
+        if (wlmaker_scroll_has(zones_ptr->scroll_ptr, c, NULL, &visible) &&
+            !visible) continue;
         struct wlr_box b = wlmtk_window_get_bounding_box(c);
         ws[n] = c;
         r[n++] = (wz_rect){ b.x, b.y, b.width, b.height };
@@ -3051,6 +2756,157 @@ static const char *_field(const char *s, char *buf, size_t len)
     return buf;
 }
 
+/* == Status as JSON ======================================================= */
+
+/** Reply being written. */
+typedef struct {
+    /** The zones. */
+    wlmaker_zones_t           *zones_ptr;
+    /** Output reported. */
+    struct wlr_output         *wlr_output_ptr;
+    /** Buffer. */
+    char                      *out_ptr;
+    /** Its size. */
+    size_t                    out_len;
+    /** Whether an element of the list was written. */
+    bool                      more;
+} _json_t;
+
+/** Appends a string, quoted. */
+static void _json_str(_json_t *j, const char *str_ptr)
+{
+    _out(j->out_ptr, j->out_len, "\"");
+    for (const char *c = NULL != str_ptr ? str_ptr : ""; '\0' != *c; ++c) {
+        if ('"' == *c || '\\' == *c) {
+            _out(j->out_ptr, j->out_len, "\\%c", *c);
+        } else if (0x20 > (unsigned char)*c) {
+            _out(j->out_ptr, j->out_len, "\\u%04x", (unsigned char)*c);
+        } else {
+            _out(j->out_ptr, j->out_len, "%c", *c);
+        }
+    }
+    _out(j->out_ptr, j->out_len, "\"");
+}
+
+/** Appends a window. */
+static void _json_window(_json_t *j, wlmtk_window_t *window_ptr)
+{
+    struct wlr_box b = wlmtk_window_get_bounding_box(window_ptr);
+    bool visible = !wlmtk_window_is_minimized(window_ptr);
+    bool column = wlmaker_scroll_has(
+        j->zones_ptr->scroll_ptr, window_ptr, &b, &visible);
+    _out(j->out_ptr, j->out_len, "{\"title\":");
+    _json_str(j, wlmtk_window_get_title(window_ptr));
+    _out(j->out_ptr, j->out_len, ",\"app_id\":");
+    _json_str(j, wlmtk_window_get_app_id(window_ptr));
+    _out(j->out_ptr, j->out_len,
+         ",\"box\":[%d,%d,%d,%d],\"column\":%s,\"visible\":%s,"
+         "\"focused\":%s,\"minimized\":%s,\"fullscreen\":%s}",
+         b.x, b.y, b.width, b.height,
+         column ? "true" : "false",
+         visible ? "true" : "false",
+         wlmtk_window_is_activated(window_ptr) ? "true" : "false",
+         wlmtk_window_is_minimized(window_ptr) ? "true" : "false",
+         wlmtk_window_is_fullscreen(window_ptr) ? "true" : "false");
+}
+
+/** Appends a workspace, with what of it is on the output. */
+static void _json_workspace(bs_dllist_node_t *dlnode_ptr, void *ud_ptr)
+{
+    _json_t *j = ud_ptr;
+    wlmtk_workspace_t *ws_ptr = wlmtk_workspace_from_dlnode(dlnode_ptr);
+    struct wlr_output *bound_ptr = wlmtk_workspace_get_wlr_output(ws_ptr);
+    if (NULL != bound_ptr && bound_ptr != j->wlr_output_ptr) return;
+    const char *name_ptr;
+    int number;
+    wlmtk_workspace_get_details(ws_ptr, &name_ptr, &number);
+    _out(j->out_ptr, j->out_len, "%s{\"number\":%d,\"name\":",
+         j->more ? "," : "", number);
+    j->more = true;
+    _json_str(j, name_ptr);
+    _out(j->out_ptr, j->out_len, ",\"shown\":%s,\"current\":%s",
+         wlmtk_workspace_shown(ws_ptr) ? "true" : "false",
+         wlmtk_desktop_get_current_workspace(
+             j->zones_ptr->server_ptr->desktop_ptr) == ws_ptr ?
+         "true" : "false");
+
+    wlmaker_scroll_strip_t strip;
+    if (wlmaker_scroll_get_strip(
+            j->zones_ptr->scroll_ptr, ws_ptr, j->wlr_output_ptr, &strip)) {
+        const wz_scroll *s = strip.scroll_ptr;
+        _out(j->out_ptr, j->out_len,
+             ",\"view\":%.0f,\"active\":%d,\"columns\":[",
+             strip.view, s->active + 1);
+        for (int c = 0; c < s->ncol; ++c) {
+            _out(j->out_ptr, j->out_len,
+                 "%s{\"width\":%d,\"full\":%s,\"tabbed\":%s,\"active\":%d,"
+                 "\"windows\":[",
+                 0 < c ? "," : "", s->col[c].width,
+                 0 < s->col[c].restore ? "true" : "false",
+                 s->col[c].tabbed ? "true" : "false", s->col[c].active + 1);
+            for (int r = 0; r < s->col[c].n; ++r) {
+                if (0 < r) _out(j->out_ptr, j->out_len, ",");
+                _json_window(j, wlmaker_scroll_window(s->col[c].id[r]));
+            }
+            _out(j->out_ptr, j->out_len, "]}");
+        }
+        _out(j->out_ptr, j->out_len, "]");
+    }
+    _out(j->out_ptr, j->out_len, ",\"windows\":[");
+    bool more = false;
+    for (bs_dllist_node_t *d =
+             wlmtk_workspace_get_windows_dllist(ws_ptr)->head_ptr;
+         NULL != d;
+         d = d->next_ptr) {
+        wlmtk_window_t *window_ptr = wlmtk_window_from_dlnode(d);
+        if (wlmaker_scroll_has(
+                j->zones_ptr->scroll_ptr, window_ptr, NULL, NULL) ||
+            wlmtk_window_get_wlr_output(window_ptr) != j->wlr_output_ptr) {
+            continue;
+        }
+        if (more) _out(j->out_ptr, j->out_len, ",");
+        more = true;
+        _json_window(j, window_ptr);
+    }
+    _out(j->out_ptr, j->out_len, "]}");
+}
+
+/** Writes the state: Outputs, their workspaces, columns and windows. */
+static void _status_json(wlmaker_zones_t *zones_ptr, char *out_ptr, size_t len)
+{
+    _json_t j = { .zones_ptr = zones_ptr, .out_ptr = out_ptr, .out_len = len };
+    _out(out_ptr, len, "{\"mode\":\"%s\",\"config_error\":",
+         wz_mode_name(wz_config_mode(&zones_ptr->cfg)));
+    if (NULL == zones_ptr->cfg_problem_ptr) {
+        _out(out_ptr, len, "null");
+    } else {
+        _json_str(&j, zones_ptr->cfg_problem_ptr);
+    }
+    _out(out_ptr, len, ",\"outputs\":[");
+    bool more = false;
+    struct wlr_output_layout_output *lo;
+    wl_list_for_each(lo, &zones_ptr->server_ptr->wlr_output_layout_ptr->outputs, link) {
+        struct wlr_box b = _output_box(zones_ptr, lo->output);
+        struct wlr_box u = wlmtk_desktop_get_usable_area(
+            zones_ptr->server_ptr->desktop_ptr, lo->output);
+        if (more) _out(out_ptr, len, ",");
+        more = true;
+        _out(out_ptr, len, "{\"name\":");
+        _json_str(&j, lo->output->name);
+        _out(out_ptr, len,
+             ",\"scale\":%.3g,\"box\":[%d,%d,%d,%d],\"area\":[%d,%d,%d,%d],"
+             "\"workspaces\":[",
+             lo->output->scale, b.x, b.y, b.width, b.height,
+             u.x, u.y, u.width, u.height);
+        j.wlr_output_ptr = lo->output;
+        j.more = false;
+        wlmtk_desktop_for_each_workspace(
+            zones_ptr->server_ptr->desktop_ptr, _json_workspace, &j);
+        _out(out_ptr, len, "]}");
+    }
+    _out(out_ptr, len, "]}\n");
+}
+
 /* ------------------------------------------------------------------------- */
 void wlmaker_zones_command(wlmaker_zones_t *zones_ptr,
                            const char *cmd_ptr,
@@ -3068,6 +2924,9 @@ void wlmaker_zones_command(wlmaker_zones_t *zones_ptr,
 
     if (0 == strcmp(buf, "ping")) {
         _out(out_ptr, out_len, "pong\n");
+    } else if (0 == strcmp(buf, "status") && NULL != arg_ptr &&
+               0 == strcmp(arg_ptr, "--json")) {
+        _status_json(zones_ptr, out_ptr, out_len);
     } else if (0 == strcmp(buf, "status")) {
         _out(out_ptr, out_len, "backend=wlmaker\nversion=%s\nzones=%s\n"
              "autotile=%s\nscroll=%s\nmode=%s\nlayout=%s\nalgorithm=%s\ndesktop=%d\n",
@@ -3089,14 +2948,20 @@ void wlmaker_zones_command(wlmaker_zones_t *zones_ptr,
                  u.x, u.y, NULL != l ? l->id : "?",
                  _autotile_on(zones_ptr, lo->output) ? "on" : "off",
                  lo->output->scale);
-            zones_sset_t *ss = _sset(zones_ptr, lo->output->name,
-                                     _workspace_number(zones_ptr), false);
-            if (NULL != ss && 0 < ss->s.ncol) {
-                _out(out_ptr, out_len, "strip=%s columns=%d active=%d left=%d right=%d\n",
-                     lo->output->name, ss->s.ncol, ss->s.active + 1, ss->nleft, ss->nright);
-                for (int c = 0; c < ss->s.ncol; ++c) {
+            wlmaker_scroll_strip_t strip;
+            if (wlmaker_scroll_get_strip(
+                    zones_ptr->scroll_ptr,
+                    wlmtk_desktop_get_shown_workspace(
+                        zones_ptr->server_ptr->desktop_ptr, lo->output),
+                    lo->output, &strip)) {
+                const wz_scroll *sc = strip.scroll_ptr;
+                _out(out_ptr, out_len, "strip=%s columns=%d active=%d left=%d right=%d"
+                     " view=%.0f\n",
+                     lo->output->name, sc->ncol, sc->active + 1, strip.nleft,
+                     strip.nright, strip.view);
+                for (int c = 0; c < sc->ncol; ++c) {
                     _out(out_ptr, out_len, "%s%d", 0 == c ? "widths=" : ",",
-                         ss->s.col[c].width);
+                         sc->col[c].width);
                 }
                 _out(out_ptr, out_len, "\n");
             }
@@ -3107,7 +2972,10 @@ void wlmaker_zones_command(wlmaker_zones_t *zones_ptr,
             ++windows;
             tiled += zones_ptr->windows[i].tiled;
             scrolled += zones_ptr->windows[i].scrolled;
-            parked += zones_ptr->windows[i].parked;
+            bool visible;
+            parked += wlmaker_scroll_has(
+                zones_ptr->scroll_ptr, zones_ptr->windows[i].window_ptr,
+                NULL, &visible) && !visible;
             snapped += !zones_ptr->windows[i].tiled && !zones_ptr->windows[i].scrolled &&
                 0 <= zones_ptr->windows[i].zone;
         }
@@ -3118,6 +2986,10 @@ void wlmaker_zones_command(wlmaker_zones_t *zones_ptr,
         _out(out_ptr, out_len, "active=%s\n", _field(
             NULL != active_ptr ? wlmtk_window_get_title(active_ptr) : "",
             title, sizeof(title)));
+        if (NULL != zones_ptr->cfg_problem_ptr) {
+            _out(out_ptr, out_len, "config-error=%s\n",
+                 zones_ptr->cfg_problem_ptr);
+        }
     } else if (0 == strcmp(buf, "mode")) {
         if (NULL != arg_ptr) {
             wz_config tmp = zones_ptr->cfg;
@@ -3199,6 +3071,7 @@ void wlmaker_zones_command(wlmaker_zones_t *zones_ptr,
         for (bs_dllist_node_t *d = list_ptr->head_ptr; NULL != d; d = d->next_ptr) {
             wlmtk_window_t *window_ptr = wlmtk_window_from_dlnode(d);
             struct wlr_box b = wlmtk_window_get_bounding_box(window_ptr);
+            wlmaker_scroll_has(zones_ptr->scroll_ptr, window_ptr, &b, NULL);
             zones_window_t *w = _win(zones_ptr, window_ptr, false);
             char cls[128], ins[128], title[256];
             _field(wlmtk_window_get_app_id(window_ptr), cls, sizeof(cls));
@@ -3208,6 +3081,8 @@ void wlmaker_zones_command(wlmaker_zones_t *zones_ptr,
                 char why[160];
                 if (NULL != w && w->tiled) {
                     snprintf(why, sizeof(why), "mosaico");
+                } else if (NULL != w && w->scrolled) {
+                    snprintf(why, sizeof(why), "coluna da Rolagem");
                 } else if (NULL != w && w->rule_ignore) {
                     snprintf(why, sizeof(why), "regra: ignorar");
                 } else if (wlmtk_window_is_dialog(window_ptr)) {
@@ -3238,9 +3113,7 @@ void wlmaker_zones_command(wlmaker_zones_t *zones_ptr,
                 _out(out_ptr, out_len, "%s\ttiled=%d\t%s\t%s\n", cls,
                      NULL != w ? w->tiled : 0, why, title);
             } else if (long_form) {
-                struct wlr_output *o = wlr_output_layout_output_at(
-                    zones_ptr->server_ptr->wlr_output_layout_ptr,
-                    b.x + b.width / 2.0, b.y + b.height / 2.0);
+                struct wlr_output *o = wlmtk_window_get_wlr_output(window_ptr);
                 _out(out_ptr, out_len, "%s\tzone=%d\ttiled=%d\t%dx%d%+d%+d\t%s\t%s\n",
                      NULL != o ? o->name : "?",
                      NULL != w ? w->zone : -1, NULL != w ? w->tiled : 0,
@@ -3292,19 +3165,22 @@ void wlmaker_zones_command(wlmaker_zones_t *zones_ptr,
                      atoi(arg_ptr) - 1);
         }
     } else if (0 == strcmp(buf, "scroll") || 0 == strcmp(buf, "column")) {
-        // Scrolling: scroll left|right|up|down|first|last|center|view-left|
-        // view-right; column next|previous|move-left|move-right|merge|split|
-        // width N%|+|-.
+        // Scrolling: scroll left|right|up|down|first|last|N|center|view-left|
+        // view-right|by PX; column next|previous|move-left|move-right|
+        // move left|right|first|last|N|merge|split|center|full|expand|
+        // tabbed on|off|toggle|width N%|+|-|height N%|+|-|auto|equal.
         char op[32] = "", a2[32] = "";
         if (NULL != arg_ptr) sscanf(arg_ptr, "%31s %31s", op, a2);
         const char *o = op, *a = a2[0] ? a2 : NULL;
         if (0 == strcmp(buf, "scroll")) {
-            if (0 <= _sdir(op) || 0 == strcmp(op, "first") || 0 == strcmp(op, "last")) {
+            if (0 <= _dir(op) || 0 < atoi(op) || 0 == strcmp(op, "first") || 0 == strcmp(op, "last")) {
                 o = "focus";
                 a = op;
             } else if (0 == strncmp(op, "view-", 5)) {
                 o = "view";
                 a = op + 5;
+            } else if (0 == strcmp(op, "by")) {
+                o = "view";
             }
         } else if (0 == strcmp(op, "next") || 0 == strcmp(op, "previous")) {
             o = "focus";
@@ -3317,6 +3193,11 @@ void wlmaker_zones_command(wlmaker_zones_t *zones_ptr,
             a = a2[0] ? a2 : "left";
         } else if (0 == strcmp(op, "split")) {
             o = "expel";
+        } else if (0 == strcmp(op, "move")) {
+            o = "move-column";
+        } else if (0 == strcmp(op, "full") || 0 == strcmp(op, "expand")) {
+            o = "width";
+            a = op;
         }
         if (!zones_ptr->cfg.scroll) {
             _out(out_ptr, out_len, "error=a Rolagem está desligada (wmake-zones mode scroll)\n");
@@ -3345,7 +3226,7 @@ void wlmaker_zones_command(wlmaker_zones_t *zones_ptr,
     } else if (0 == strcmp(buf, "restore")) {
         wlmtk_window_t *window_ptr = _active(zones_ptr);
         zones_window_t *w = _win(zones_ptr, window_ptr, false);
-        if (NULL != w && (w->tiled || w->has_restore)) {
+        if (NULL != w && !w->scrolled && (w->tiled || w->has_restore)) {
             _hist_push(zones_ptr, &window_ptr, 1);
             _restore(zones_ptr, w);
         }
@@ -3353,7 +3234,9 @@ void wlmaker_zones_command(wlmaker_zones_t *zones_ptr,
         _hist_push_all(zones_ptr, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
         for (int i = 0; i < WINDOWS_MAX; ++i) {
             zones_window_t *w = &zones_ptr->windows[i];
-            if (NULL != w->window_ptr && !w->tiled) _restore(zones_ptr, w);
+            if (NULL != w->window_ptr && !w->tiled && !w->scrolled) {
+                _restore(zones_ptr, w);
+            }
         }
     } else if (0 == strcmp(buf, "arrange")) {
         _arrange(zones_ptr);
@@ -3512,7 +3395,7 @@ static int _zones_conn_readable(int fd, __UNUSED__ uint32_t mask, void *data_ptr
         }
     }
     if (0 < conn_ptr->len) {
-        static char out[16384];
+        static char out[131072];
         wlmaker_zones_command(conn_ptr->zones_ptr, conn_ptr->line, out, sizeof(out));
         size_t l = strlen(out);
         if (0 == l) strcpy(out, "ok\n");
@@ -3571,6 +3454,7 @@ wlmaker_zones_t *wlmaker_zones_create(wlmaker_server_t *server_ptr)
     zones_ptr->cfg_path_ptr = wz_config_path();
     wz_config_defaults(&zones_ptr->cfg);
     wz_config_load(&zones_ptr->cfg, zones_ptr->cfg_path_ptr);
+    _config_problem(zones_ptr, zones_ptr->cfg.problem);
     wz_theme_load(&zones_ptr->theme, NULL);
     wz_history_init(&zones_ptr->history, zones_ptr->cfg.history_depth);
 
@@ -3596,6 +3480,20 @@ wlmaker_zones_t *wlmaker_zones_create(wlmaker_server_t *server_ptr)
     wlmtk_element_set_visible(wlmtk_buffer_element(&zones_ptr->buffer), true);
     wlmtk_container_add_element(&zones_ptr->super_panel.super_container,
                                 wlmtk_buffer_element(&zones_ptr->buffer));
+
+    const wlmaker_scroll_owner_t scroll_owner = {
+        .ud_ptr = zones_ptr,
+        .prepare = _rules_run,
+        .accepts = _scroll_accepts,
+        .entered = _scroll_entered,
+        .left = _scroll_left
+    };
+    zones_ptr->scroll_ptr = wlmaker_scroll_create(
+        server_ptr, &zones_ptr->cfg, &scroll_owner);
+    if (NULL == zones_ptr->scroll_ptr) {
+        wlmaker_zones_destroy(zones_ptr);
+        return NULL;
+    }
 
     wlmtk_desktop_events_t *e = wlmtk_desktop_events(server_ptr->desktop_ptr);
     wlmtk_util_connect_listener_signal(&e->window_move_begin,
@@ -3656,16 +3554,8 @@ wlmaker_zones_t *wlmaker_zones_create(wlmaker_server_t *server_ptr)
 void wlmaker_zones_destroy(wlmaker_zones_t *zones_ptr)
 {
     if (NULL == zones_ptr) return;
-    // The windows outlive the zones (the server closes the clients later):
-    // Their activation signal must not reach the freed slots.
-    for (int i = 0; i < WINDOWS_MAX; ++i) {
-        zones_window_t *w = &zones_ptr->windows[i];
-        if (w->activated_connected) {
-            wlmtk_util_disconnect_listener(&w->activated_listener);
-            w->activated_connected = false;
-        }
-    }
-    for (int i = 0; i < TSETS_MAX; ++i) wz_scroll_free(&zones_ptr->ssets[i].s);
+    // The windows outlive the zones (the server closes the clients later).
+    wlmaker_scroll_destroy(zones_ptr->scroll_ptr);
     _picker_close(zones_ptr);
     _wlmaker_zones_overlay_hide(zones_ptr);
     if (NULL != zones_ptr->esc_binding_ptr) {
@@ -3713,6 +3603,7 @@ void wlmaker_zones_destroy(wlmaker_zones_t *zones_ptr)
     free(zones_ptr->shown_tree_ptr);
     wz_history_free(&zones_ptr->history);
     wz_config_free(&zones_ptr->cfg);
+    free(zones_ptr->cfg_problem_ptr);
     free(zones_ptr->cfg_path_ptr);
     free(zones_ptr);
 }
@@ -3725,6 +3616,11 @@ void wlmaker_zones_reload(wlmaker_zones_t *zones_ptr)
     wz_config c;
     wz_config_defaults(&c);
     wz_config_load(&c, zones_ptr->cfg_path_ptr);
+    _config_problem(zones_ptr, c.problem);
+    if (NULL != c.problem) {
+        wz_config_free(&c);
+        return;
+    }
     wz_config_free(&zones_ptr->cfg);
     zones_ptr->cfg = c;
     wz_theme_load(&zones_ptr->theme, NULL);
