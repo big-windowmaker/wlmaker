@@ -137,6 +137,44 @@ typedef bool (*wlmim_button_filter_t)(
     const struct wlr_pointer_button_event *wlr_pointer_button_event_ptr,
     uint32_t modifiers);
 
+/** Phase of a swipe. */
+typedef enum {
+    WLMIM_SWIPE_BEGIN,
+    WLMIM_SWIPE_UPDATE,
+    WLMIM_SWIPE_END,
+} wlmim_swipe_phase_t;
+
+/** A swipe on a touchpad, or a drag with the middle button and a modifier. */
+typedef struct {
+    /** Phase. */
+    wlmim_swipe_phase_t       phase;
+    /** Number of fingers. 0 for a drag with the button. */
+    uint32_t                  fingers;
+    /** At the beginning: The keyboard modifiers held. */
+    uint32_t                  modifiers;
+    /** Time of the event. */
+    uint32_t                  time_msec;
+    /** For an update: Motion since the last event, in pixels. */
+    double                    dx;
+    /** See @ref wlmim_swipe_t::dx. */
+    double                    dy;
+    /** At the end: It was cancelled. */
+    bool                      cancelled;
+} wlmim_swipe_t;
+
+/**
+ * Filter for swipes.
+ *
+ * @param ud_ptr
+ * @param swipe_ptr
+ *
+ * @return At the beginning: Whether to consume the whole swipe. Clients then
+ *     do not see it. Not used for the other phases.
+ */
+typedef bool (*wlmim_swipe_filter_t)(
+    void *ud_ptr,
+    const wlmim_swipe_t *swipe_ptr);
+
 typedef bool (*wlmim_keybinding_callback_t)(
     const struct wlmim_keybinding_combo *kc);
 
@@ -230,6 +268,27 @@ bool wlmim_filter_button(
     wlmim_t *input_manager_ptr,
     const struct wlr_pointer_button_event *wlr_pointer_button_event_ptr,
     uint32_t modifiers);
+
+/**
+ * Sets the filter for swipes. There is one filter; this replaces it.
+ *
+ * @param input_manager_ptr
+ * @param filter              The filter, or NULL to clear it.
+ * @param ud_ptr              Passed to `filter`.
+ */
+void wlmim_set_swipe_filter(
+    wlmim_t *input_manager_ptr,
+    wlmim_swipe_filter_t filter,
+    void *ud_ptr);
+
+/**
+ * Runs the swipe filter, if any.
+ *
+ * @return See @ref wlmim_swipe_filter_t.
+ */
+bool wlmim_filter_swipe(
+    wlmim_t *input_manager_ptr,
+    const wlmim_swipe_t *swipe_ptr);
 
 /** @return Pointer to struct wlr_cursor of @ref wlmim_t::cursor_ptr. */
 struct wlr_cursor *wlmim_wlr_cursor(wlmim_t *input_manager_ptr);

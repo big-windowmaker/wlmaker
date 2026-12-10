@@ -169,6 +169,28 @@ void wlmaker_scroll_drag_end(
     double y,
     bool cancelled);
 
+/**
+ * The strip shown on the output follows a swipe.
+ *
+ * @param scroll_ptr
+ * @param wlr_output_ptr
+ * @param by                  How far to scroll, in pixels. Positive: Towards
+ *                            the last column.
+ */
+void wlmaker_scroll_swipe(
+    wlmaker_scroll_t *scroll_ptr,
+    struct wlr_output *wlr_output_ptr,
+    double by);
+
+/**
+ * The swipe ended: The strip stops at a column, which gets the focus.
+ *
+ * @param scroll_ptr
+ * @param speed               Speed of the swipe, in pixels per second, with
+ *                            the sign of `by` above. 0 for no inertia.
+ */
+void wlmaker_scroll_swipe_end(wlmaker_scroll_t *scroll_ptr, double speed);
+
 /** The user resized the window: Its column takes the size. */
 void wlmaker_scroll_resized(
     wlmaker_scroll_t *scroll_ptr,

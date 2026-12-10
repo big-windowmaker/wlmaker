@@ -69,6 +69,7 @@ void wlmaker_zones_command(__UNUSED__ wlmaker_zones_t *zones_ptr,
 #include "input/manager.h"
 #include "scroll.h"
 #include "server.h"
+#include "swipe.h"
 #include "toolkit/toolkit.h"
 
 #include "wz-config.h"
@@ -276,6 +277,8 @@ struct _wlmaker_zones_t {
     wlmaker_scroll_t          *scroll_ptr;
     /** The workspaces that come and go, in the scrolling. */
     wlmaker_dynamic_workspaces_t *dynamic_ptr;
+    /** Swipes on a touchpad, in the scrolling. */
+    wlmaker_swipe_t           *swipe_ptr;
     /** The scrolling was entered, and did not find its strips yet. */
     bool                      scroll_entering;
     /** What was wrong in the configuration file, NULL if nothing was. */
@@ -2034,6 +2037,19 @@ static void _wlmaker_zones_apply_drag_modifier(wlmaker_zones_t *zones_ptr,
 {
     if (NULL == window_ptr) return;
     wlmtk_window_set_drag_modifier(window_ptr, _drag_mods(zones_ptr->cfg.drag_modifier));
+}
+
+/**
+ * Implements @ref wlmim_swipe_filter_t: The middle button swipes with the
+ * modifiers that move and resize a window with the other two.
+ */
+static bool _swipe_filter(void *ud_ptr, const wlmim_swipe_t *swipe_ptr)
+{
+    wlmaker_zones_t *zones_ptr = ud_ptr;
+    uint32_t mods = _drag_mods(zones_ptr->cfg.drag_modifier);
+    if (WLMIM_SWIPE_BEGIN == swipe_ptr->phase && 0 == swipe_ptr->fingers &&
+        (0 == mods || mods != (mods & swipe_ptr->modifiers))) return false;
+    return wlmaker_swipe_handle(zones_ptr->swipe_ptr, swipe_ptr);
 }
 
 /* == Scrolling and the memory of the free mode ============================ */
@@ -3838,10 +3854,17 @@ wlmaker_zones_t *wlmaker_zones_create(wlmaker_server_t *server_ptr)
         zones_ptr->dynamic_ptr = wlmaker_dynamic_workspaces_create(
             server_ptr, &zones_ptr->cfg, zones_ptr->scroll_ptr);
     }
-    if (NULL == zones_ptr->dynamic_ptr) {
+    if (NULL != zones_ptr->dynamic_ptr) {
+        zones_ptr->swipe_ptr = wlmaker_swipe_create(
+            server_ptr, &zones_ptr->cfg,
+            zones_ptr->scroll_ptr, zones_ptr->dynamic_ptr);
+    }
+    if (NULL == zones_ptr->swipe_ptr) {
         wlmaker_zones_destroy(zones_ptr);
         return NULL;
     }
+    wlmim_set_swipe_filter(
+        server_ptr->input_manager_ptr, _swipe_filter, zones_ptr);
 
     wlmtk_desktop_events_t *e = wlmtk_desktop_events(server_ptr->desktop_ptr);
     wlmtk_util_connect_listener_signal(&e->window_move_begin,
@@ -3903,6 +3926,9 @@ void wlmaker_zones_destroy(wlmaker_zones_t *zones_ptr)
 {
     if (NULL == zones_ptr) return;
     // The windows outlive the zones (the server closes the clients later).
+    wlmim_set_swipe_filter(
+        zones_ptr->server_ptr->input_manager_ptr, NULL, NULL);
+    wlmaker_swipe_destroy(zones_ptr->swipe_ptr);
     wlmaker_dynamic_workspaces_destroy(zones_ptr->dynamic_ptr);
     wlmaker_scroll_destroy(zones_ptr->scroll_ptr);
     _picker_close(zones_ptr);

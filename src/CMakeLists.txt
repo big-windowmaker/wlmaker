@@ -122,6 +122,7 @@ target_sources(wlmaker_lib PRIVATE
   root_menu.c
   scroll.c
   server.c
+  swipe.c
   task_list.c
   zones.c
   tile_drag.c

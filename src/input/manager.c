@@ -101,6 +101,10 @@ struct _wlmim_t {
     wlmim_button_filter_t     button_filter;
     /** Argument to @ref wlmim_t::button_filter. */
     void                      *button_filter_ud_ptr;
+    /** Optional filter for swipes. */
+    wlmim_swipe_filter_t      swipe_filter;
+    /** Argument to @ref wlmim_t::swipe_filter. */
+    void                      *swipe_filter_ud_ptr;
 };
 
 /** Wraps an input device. */
@@ -377,6 +381,26 @@ bool wlmim_filter_button(
         input_manager_ptr->button_filter_ud_ptr,
         wlr_pointer_button_event_ptr,
         modifiers);
+}
+
+/* ------------------------------------------------------------------------- */
+void wlmim_set_swipe_filter(
+    wlmim_t *input_manager_ptr,
+    wlmim_swipe_filter_t filter,
+    void *ud_ptr)
+{
+    input_manager_ptr->swipe_filter = filter;
+    input_manager_ptr->swipe_filter_ud_ptr = ud_ptr;
+}
+
+/* ------------------------------------------------------------------------- */
+bool wlmim_filter_swipe(
+    wlmim_t *input_manager_ptr,
+    const wlmim_swipe_t *swipe_ptr)
+{
+    if (NULL == input_manager_ptr->swipe_filter) return false;
+    return input_manager_ptr->swipe_filter(
+        input_manager_ptr->swipe_filter_ud_ptr, swipe_ptr);
 }
 
 /* ------------------------------------------------------------------------- */

@@ -45,6 +45,7 @@
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_pointer.h>
 #include <wlr/types/wlr_pointer_constraints_v1.h>
+#include <wlr/types/wlr_pointer_gestures_v1.h>
 #include <wlr/types/wlr_relative_pointer_v1.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_xcursor_manager.h>
@@ -90,6 +91,22 @@ struct _wlmim_cursor_t {
     struct wl_listener        axis_listener;
     /** Listener for the `frame` event of `wlr_cursor`. */
     struct wl_listener        frame_listener;
+    /** Listener for the `swipe_begin` event of `wlr_cursor`. */
+    struct wl_listener        swipe_begin_listener;
+    /** Listener for the `swipe_update` event of `wlr_cursor`. */
+    struct wl_listener        swipe_update_listener;
+    /** Listener for the `swipe_end` event of `wlr_cursor`. */
+    struct wl_listener        swipe_end_listener;
+    /** Listener for the `pinch_begin` event of `wlr_cursor`. */
+    struct wl_listener        pinch_begin_listener;
+    /** Listener for the `pinch_update` event of `wlr_cursor`. */
+    struct wl_listener        pinch_update_listener;
+    /** Listener for the `pinch_end` event of `wlr_cursor`. */
+    struct wl_listener        pinch_end_listener;
+    /** Listener for the `hold_begin` event of `wlr_cursor`. */
+    struct wl_listener        hold_begin_listener;
+    /** Listener for the `hold_end` event of `wlr_cursor`. */
+    struct wl_listener        hold_end_listener;
 
     /** Listener for the `request_set_cursor` event of `wlr_seat`. */
     struct wl_listener        seat_request_set_cursor_listener;
@@ -106,6 +123,8 @@ struct _wlmim_cursor_t {
     struct wlr_relative_pointer_manager_v1 *wlr_relative_pointer_manager_v1_ptr;
     /** The pointer constraints manager. Owned by wl_display. */
     struct wlr_pointer_constraints_v1 *wlr_pointer_constraints_v1_ptr;
+    /** The pointer gestures, for the clients. Owned by wl_display. */
+    struct wlr_pointer_gestures_v1 *wlr_pointer_gestures_v1_ptr;
     /** The constraint in effect: on the surface with pointer focus. */
     struct wlr_pointer_constraint_v1 *active_constraint_ptr;
     /** `new_constraint` of `wlr_pointer_constraints_v1::events`. */
@@ -117,6 +136,14 @@ struct _wlmim_cursor_t {
 
     /** Whether the current left-button press emulates a right button. */
     bool                      left_button_emulates_right;
+    /** Whether the filter consumes the current swipe. */
+    bool                      swipe_consumed;
+    /** Whether a drag with the middle button is given to the swipe filter. */
+    bool                      dragging;
+    /** Position at the last event of that drag. */
+    double                    drag_x;
+    /** See @ref _wlmim_cursor_t::drag_x. */
+    double                    drag_y;
 
     /** The output layout, for the scale of the outputs. */
     struct wlr_output_layout  *wlr_output_layout_ptr;
@@ -182,10 +209,39 @@ static void _wlmim_cursor_handle_motion_absolute(
 static void _wlmim_cursor_handle_button(
     struct wl_listener *listener_ptr,
     void *data_ptr);
+static bool _wlmim_cursor_drag_button(
+    wlmim_cursor_t *cursor_ptr,
+    const struct wlr_pointer_button_event *wlr_pointer_button_event_ptr,
+    uint32_t modifiers);
 static void _wlmim_cursor_handle_axis(
     struct wl_listener *listener_ptr,
     void *data_ptr);
 static void _wlmim_cursor_handle_frame(
+    struct wl_listener *listener_ptr,
+    void *data_ptr);
+
+static void _wlmim_cursor_handle_swipe_begin(
+    struct wl_listener *listener_ptr,
+    void *data_ptr);
+static void _wlmim_cursor_handle_swipe_update(
+    struct wl_listener *listener_ptr,
+    void *data_ptr);
+static void _wlmim_cursor_handle_swipe_end(
+    struct wl_listener *listener_ptr,
+    void *data_ptr);
+static void _wlmim_cursor_handle_pinch_begin(
+    struct wl_listener *listener_ptr,
+    void *data_ptr);
+static void _wlmim_cursor_handle_pinch_update(
+    struct wl_listener *listener_ptr,
+    void *data_ptr);
+static void _wlmim_cursor_handle_pinch_end(
+    struct wl_listener *listener_ptr,
+    void *data_ptr);
+static void _wlmim_cursor_handle_hold_begin(
+    struct wl_listener *listener_ptr,
+    void *data_ptr);
+static void _wlmim_cursor_handle_hold_end(
     struct wl_listener *listener_ptr,
     void *data_ptr);
 
@@ -370,6 +426,16 @@ wlmim_cursor_t *wlmim_cursor_create(
             &cursor_ptr->wlr_seat_ptr->pointer_state.events.focus_change,
             &cursor_ptr->pointer_focus_change_listener,
             _wlmim_cursor_handle_pointer_focus_change);
+
+        cursor_ptr->wlr_pointer_gestures_v1_ptr =
+            wlr_pointer_gestures_v1_create(wl_display_ptr);
+        if (NULL == cursor_ptr->wlr_pointer_gestures_v1_ptr) {
+            bs_log(BS_ERROR,
+                   "Failed wlr_pointer_gestures_v1_create(%p)",
+                   wl_display_ptr);
+            wlmim_cursor_destroy(cursor_ptr);
+            return NULL;
+        }
     }
 
     // tinywl: wlr_cursor *only* displays an image on screen. It does not move
@@ -401,6 +467,38 @@ wlmim_cursor_t *wlmim_cursor_create(
         &cursor_ptr->wlr_cursor_ptr->events.frame,
         &cursor_ptr->frame_listener,
         _wlmim_cursor_handle_frame);
+    wlmtk_util_connect_listener_signal(
+        &cursor_ptr->wlr_cursor_ptr->events.swipe_begin,
+        &cursor_ptr->swipe_begin_listener,
+        _wlmim_cursor_handle_swipe_begin);
+    wlmtk_util_connect_listener_signal(
+        &cursor_ptr->wlr_cursor_ptr->events.swipe_update,
+        &cursor_ptr->swipe_update_listener,
+        _wlmim_cursor_handle_swipe_update);
+    wlmtk_util_connect_listener_signal(
+        &cursor_ptr->wlr_cursor_ptr->events.swipe_end,
+        &cursor_ptr->swipe_end_listener,
+        _wlmim_cursor_handle_swipe_end);
+    wlmtk_util_connect_listener_signal(
+        &cursor_ptr->wlr_cursor_ptr->events.pinch_begin,
+        &cursor_ptr->pinch_begin_listener,
+        _wlmim_cursor_handle_pinch_begin);
+    wlmtk_util_connect_listener_signal(
+        &cursor_ptr->wlr_cursor_ptr->events.pinch_update,
+        &cursor_ptr->pinch_update_listener,
+        _wlmim_cursor_handle_pinch_update);
+    wlmtk_util_connect_listener_signal(
+        &cursor_ptr->wlr_cursor_ptr->events.pinch_end,
+        &cursor_ptr->pinch_end_listener,
+        _wlmim_cursor_handle_pinch_end);
+    wlmtk_util_connect_listener_signal(
+        &cursor_ptr->wlr_cursor_ptr->events.hold_begin,
+        &cursor_ptr->hold_begin_listener,
+        _wlmim_cursor_handle_hold_begin);
+    wlmtk_util_connect_listener_signal(
+        &cursor_ptr->wlr_cursor_ptr->events.hold_end,
+        &cursor_ptr->hold_end_listener,
+        _wlmim_cursor_handle_hold_end);
 
     wlmtk_util_connect_listener_signal(
         &cursor_ptr->wlr_seat_ptr->events.request_set_cursor,
@@ -425,6 +523,14 @@ void wlmim_cursor_destroy(wlmim_cursor_t *cursor_ptr)
     wlmtk_util_disconnect_listener(
         &cursor_ptr->seat_request_set_cursor_listener);
     if (NULL != cursor_ptr->wlr_cursor_ptr) {
+        wlmtk_util_disconnect_listener(&cursor_ptr->hold_end_listener);
+        wlmtk_util_disconnect_listener(&cursor_ptr->hold_begin_listener);
+        wlmtk_util_disconnect_listener(&cursor_ptr->pinch_end_listener);
+        wlmtk_util_disconnect_listener(&cursor_ptr->pinch_update_listener);
+        wlmtk_util_disconnect_listener(&cursor_ptr->pinch_begin_listener);
+        wlmtk_util_disconnect_listener(&cursor_ptr->swipe_end_listener);
+        wlmtk_util_disconnect_listener(&cursor_ptr->swipe_update_listener);
+        wlmtk_util_disconnect_listener(&cursor_ptr->swipe_begin_listener);
         wlmtk_util_disconnect_listener(&cursor_ptr->frame_listener);
         wlmtk_util_disconnect_listener(&cursor_ptr->axis_listener);
         wlmtk_util_disconnect_listener(&cursor_ptr->button_listener);
@@ -909,7 +1015,42 @@ void _wlmim_cursor_handle_button(
     if (wlmim_filter_button(cursor_ptr->input_manager_ptr, &ev, modifiers)) {
         return;
     }
+    if (_wlmim_cursor_drag_button(cursor_ptr, &ev, modifiers)) return;
     wlmtk_root_pointer_button(cursor_ptr->root_ptr, &ev, modifiers);
+}
+
+/* ------------------------------------------------------------------------- */
+/**
+ * Offers a drag with the middle button and a modifier to the swipe filter.
+ *
+ * @return Whether the button event is part of such a drag.
+ */
+bool _wlmim_cursor_drag_button(
+    wlmim_cursor_t *cursor_ptr,
+    const struct wlr_pointer_button_event *wlr_pointer_button_event_ptr,
+    uint32_t modifiers)
+{
+    if (BTN_MIDDLE != wlr_pointer_button_event_ptr->button) return false;
+    wlmim_swipe_t swipe = {
+        .phase = WLMIM_SWIPE_BEGIN,
+        .modifiers = modifiers,
+        .time_msec = wlr_pointer_button_event_ptr->time_msec
+    };
+    if (WL_POINTER_BUTTON_STATE_PRESSED ==
+        wlr_pointer_button_event_ptr->state) {
+        if (0 == modifiers || cursor_ptr->swipe_consumed ||
+            NULL != cursor_ptr->active_constraint_ptr) return false;
+        cursor_ptr->dragging = wlmim_filter_swipe(
+            cursor_ptr->input_manager_ptr, &swipe);
+        cursor_ptr->drag_x = cursor_ptr->wlr_cursor_ptr->x;
+        cursor_ptr->drag_y = cursor_ptr->wlr_cursor_ptr->y;
+        return cursor_ptr->dragging;
+    }
+    if (!cursor_ptr->dragging) return false;
+    cursor_ptr->dragging = false;
+    swipe.phase = WLMIM_SWIPE_END;
+    wlmim_filter_swipe(cursor_ptr->input_manager_ptr, &swipe);
+    return true;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -965,6 +1106,184 @@ void _wlmim_cursor_handle_frame(
 
 /* ------------------------------------------------------------------------- */
 /**
+ * Handler for `swipe_begin` of `wlr_cursor`: Offered to the filter first. A
+ * client that locked or confined the pointer gets all of them.
+ */
+void _wlmim_cursor_handle_swipe_begin(
+    struct wl_listener *listener_ptr,
+    void *data_ptr)
+{
+    wlmim_cursor_t *cursor_ptr = BS_CONTAINER_OF(
+        listener_ptr, wlmim_cursor_t, swipe_begin_listener);
+    struct wlr_pointer_swipe_begin_event *e_ptr = data_ptr;
+    wlmim_report_activity(cursor_ptr->input_manager_ptr);
+
+    wlmim_swipe_t swipe = {
+        .phase = WLMIM_SWIPE_BEGIN,
+        .fingers = e_ptr->fingers,
+        .time_msec = e_ptr->time_msec
+    };
+    cursor_ptr->swipe_consumed =
+        NULL == cursor_ptr->active_constraint_ptr &&
+        !cursor_ptr->dragging &&
+        wlmim_filter_swipe(cursor_ptr->input_manager_ptr, &swipe);
+    if (cursor_ptr->swipe_consumed ||
+        NULL == cursor_ptr->wlr_pointer_gestures_v1_ptr) return;
+    wlr_pointer_gestures_v1_send_swipe_begin(
+        cursor_ptr->wlr_pointer_gestures_v1_ptr,
+        cursor_ptr->wlr_seat_ptr,
+        e_ptr->time_msec,
+        e_ptr->fingers);
+}
+
+/** Handler for `swipe_update` of `wlr_cursor`. */
+void _wlmim_cursor_handle_swipe_update(
+    struct wl_listener *listener_ptr,
+    void *data_ptr)
+{
+    wlmim_cursor_t *cursor_ptr = BS_CONTAINER_OF(
+        listener_ptr, wlmim_cursor_t, swipe_update_listener);
+    struct wlr_pointer_swipe_update_event *e_ptr = data_ptr;
+    wlmim_report_activity(cursor_ptr->input_manager_ptr);
+
+    if (cursor_ptr->swipe_consumed) {
+        wlmim_swipe_t swipe = {
+            .phase = WLMIM_SWIPE_UPDATE,
+            .fingers = e_ptr->fingers,
+            .time_msec = e_ptr->time_msec,
+            .dx = e_ptr->dx,
+            .dy = e_ptr->dy
+        };
+        wlmim_filter_swipe(cursor_ptr->input_manager_ptr, &swipe);
+        return;
+    }
+    if (NULL == cursor_ptr->wlr_pointer_gestures_v1_ptr) return;
+    wlr_pointer_gestures_v1_send_swipe_update(
+        cursor_ptr->wlr_pointer_gestures_v1_ptr,
+        cursor_ptr->wlr_seat_ptr,
+        e_ptr->time_msec,
+        e_ptr->dx,
+        e_ptr->dy);
+}
+
+/** Handler for `swipe_end` of `wlr_cursor`. */
+void _wlmim_cursor_handle_swipe_end(
+    struct wl_listener *listener_ptr,
+    void *data_ptr)
+{
+    wlmim_cursor_t *cursor_ptr = BS_CONTAINER_OF(
+        listener_ptr, wlmim_cursor_t, swipe_end_listener);
+    struct wlr_pointer_swipe_end_event *e_ptr = data_ptr;
+    wlmim_report_activity(cursor_ptr->input_manager_ptr);
+
+    if (cursor_ptr->swipe_consumed) {
+        cursor_ptr->swipe_consumed = false;
+        wlmim_swipe_t swipe = {
+            .phase = WLMIM_SWIPE_END,
+            .time_msec = e_ptr->time_msec,
+            .cancelled = e_ptr->cancelled
+        };
+        wlmim_filter_swipe(cursor_ptr->input_manager_ptr, &swipe);
+        return;
+    }
+    if (NULL == cursor_ptr->wlr_pointer_gestures_v1_ptr) return;
+    wlr_pointer_gestures_v1_send_swipe_end(
+        cursor_ptr->wlr_pointer_gestures_v1_ptr,
+        cursor_ptr->wlr_seat_ptr,
+        e_ptr->time_msec,
+        e_ptr->cancelled);
+}
+
+/** Handler for `pinch_begin` of `wlr_cursor`: For the client. */
+void _wlmim_cursor_handle_pinch_begin(
+    struct wl_listener *listener_ptr,
+    void *data_ptr)
+{
+    wlmim_cursor_t *cursor_ptr = BS_CONTAINER_OF(
+        listener_ptr, wlmim_cursor_t, pinch_begin_listener);
+    struct wlr_pointer_pinch_begin_event *e_ptr = data_ptr;
+    wlmim_report_activity(cursor_ptr->input_manager_ptr);
+    if (NULL == cursor_ptr->wlr_pointer_gestures_v1_ptr) return;
+    wlr_pointer_gestures_v1_send_pinch_begin(
+        cursor_ptr->wlr_pointer_gestures_v1_ptr,
+        cursor_ptr->wlr_seat_ptr,
+        e_ptr->time_msec,
+        e_ptr->fingers);
+}
+
+/** Handler for `pinch_update` of `wlr_cursor`: For the client. */
+void _wlmim_cursor_handle_pinch_update(
+    struct wl_listener *listener_ptr,
+    void *data_ptr)
+{
+    wlmim_cursor_t *cursor_ptr = BS_CONTAINER_OF(
+        listener_ptr, wlmim_cursor_t, pinch_update_listener);
+    struct wlr_pointer_pinch_update_event *e_ptr = data_ptr;
+    wlmim_report_activity(cursor_ptr->input_manager_ptr);
+    if (NULL == cursor_ptr->wlr_pointer_gestures_v1_ptr) return;
+    wlr_pointer_gestures_v1_send_pinch_update(
+        cursor_ptr->wlr_pointer_gestures_v1_ptr,
+        cursor_ptr->wlr_seat_ptr,
+        e_ptr->time_msec,
+        e_ptr->dx,
+        e_ptr->dy,
+        e_ptr->scale,
+        e_ptr->rotation);
+}
+
+/** Handler for `pinch_end` of `wlr_cursor`: For the client. */
+void _wlmim_cursor_handle_pinch_end(
+    struct wl_listener *listener_ptr,
+    void *data_ptr)
+{
+    wlmim_cursor_t *cursor_ptr = BS_CONTAINER_OF(
+        listener_ptr, wlmim_cursor_t, pinch_end_listener);
+    struct wlr_pointer_pinch_end_event *e_ptr = data_ptr;
+    wlmim_report_activity(cursor_ptr->input_manager_ptr);
+    if (NULL == cursor_ptr->wlr_pointer_gestures_v1_ptr) return;
+    wlr_pointer_gestures_v1_send_pinch_end(
+        cursor_ptr->wlr_pointer_gestures_v1_ptr,
+        cursor_ptr->wlr_seat_ptr,
+        e_ptr->time_msec,
+        e_ptr->cancelled);
+}
+
+/** Handler for `hold_begin` of `wlr_cursor`: For the client. */
+void _wlmim_cursor_handle_hold_begin(
+    struct wl_listener *listener_ptr,
+    void *data_ptr)
+{
+    wlmim_cursor_t *cursor_ptr = BS_CONTAINER_OF(
+        listener_ptr, wlmim_cursor_t, hold_begin_listener);
+    struct wlr_pointer_hold_begin_event *e_ptr = data_ptr;
+    wlmim_report_activity(cursor_ptr->input_manager_ptr);
+    if (NULL == cursor_ptr->wlr_pointer_gestures_v1_ptr) return;
+    wlr_pointer_gestures_v1_send_hold_begin(
+        cursor_ptr->wlr_pointer_gestures_v1_ptr,
+        cursor_ptr->wlr_seat_ptr,
+        e_ptr->time_msec,
+        e_ptr->fingers);
+}
+
+/** Handler for `hold_end` of `wlr_cursor`: For the client. */
+void _wlmim_cursor_handle_hold_end(
+    struct wl_listener *listener_ptr,
+    void *data_ptr)
+{
+    wlmim_cursor_t *cursor_ptr = BS_CONTAINER_OF(
+        listener_ptr, wlmim_cursor_t, hold_end_listener);
+    struct wlr_pointer_hold_end_event *e_ptr = data_ptr;
+    wlmim_report_activity(cursor_ptr->input_manager_ptr);
+    if (NULL == cursor_ptr->wlr_pointer_gestures_v1_ptr) return;
+    wlr_pointer_gestures_v1_send_hold_end(
+        cursor_ptr->wlr_pointer_gestures_v1_ptr,
+        cursor_ptr->wlr_seat_ptr,
+        e_ptr->time_msec,
+        e_ptr->cancelled);
+}
+
+/* ------------------------------------------------------------------------- */
+/**
  * Handler for the `request_set_cursor` event of `wlr_seat`.
  *
  * This event is raised when a client provides a cursor image. It is accepted
@@ -1013,6 +1332,19 @@ void _wlmim_cursor_process_motion(
     wl_signal_emit_mutable(
         &wlmim_events(cursor_ptr->input_manager_ptr)->cursor_position_updated,
         cursor_ptr->wlr_cursor_ptr);
+
+    if (cursor_ptr->dragging) {
+        wlmim_swipe_t swipe = {
+            .phase = WLMIM_SWIPE_UPDATE,
+            .time_msec = time_msec,
+            .dx = cursor_ptr->wlr_cursor_ptr->x - cursor_ptr->drag_x,
+            .dy = cursor_ptr->wlr_cursor_ptr->y - cursor_ptr->drag_y
+        };
+        cursor_ptr->drag_x = cursor_ptr->wlr_cursor_ptr->x;
+        cursor_ptr->drag_y = cursor_ptr->wlr_cursor_ptr->y;
+        wlmim_filter_swipe(cursor_ptr->input_manager_ptr, &swipe);
+        return;
+    }
 
     wlmtk_root_pointer_motion(
         cursor_ptr->root_ptr,

@@ -44,6 +44,8 @@
 #define EDGE_PX 48
 /** Scrolling speed at the very edge, in pixels per second. */
 #define EDGE_SPEED 1500.0
+/** A swipe goes on for this long at the speed it was released, in seconds. */
+#define SWIPE_INERTIA 0.3
 
 /** Forward declaration: A strip. */
 typedef struct _strip_t strip_t;
@@ -85,6 +87,8 @@ struct _wlmaker_scroll_t {
     scroll_window_t           *drag_window_ptr;
     /** The strip below the pointer of the drag. */
     strip_t                   *drag_strip_ptr;
+    /** The strip that follows a swipe. */
+    strip_t                   *swipe_strip_ptr;
 
     /** Listener for @ref wlmtk_desktop_events_t::window_mapped. */
     struct wl_listener        window_mapped_listener;
@@ -140,6 +144,10 @@ struct _strip_t {
     struct wlr_output         *clock_output_ptr;
     /** When the animation started, in milliseconds. */
     double                    start_msec;
+    /** How long it takes, in milliseconds. */
+    double                    duration_msec;
+    /** Speed of the swipe that ended, until the next layout. */
+    double                    release_speed;
     /** Time of the last frame, in milliseconds. */
     double                    frame_msec;
     /** Scrolling at the edge during a drag, in pixels per second. */
@@ -239,6 +247,7 @@ static wz_view_ctx _strip_ctx(
 static void _strip_insert(strip_t *strip_ptr, scroll_window_t *w, int width);
 static void _strip_arrange(strip_t *strip_ptr, bool animate);
 static void _strip_settle(strip_t *strip_ptr);
+static void _strip_start(strip_t *strip_ptr, struct wlr_output *wlr_output_ptr);
 static void _strip_stop(strip_t *strip_ptr);
 static void _strip_activate(strip_t *strip_ptr);
 static strip_t *_strip_of_active_window(wlmaker_scroll_t *scroll_ptr);
@@ -331,6 +340,7 @@ void wlmaker_scroll_leave(
     scroll_ptr->active = false;
     scroll_ptr->drag_window_ptr = NULL;
     scroll_ptr->drag_strip_ptr = NULL;
+    scroll_ptr->swipe_strip_ptr = NULL;
 
     for (bs_dllist_node_t *n = scroll_ptr->windows.head_ptr;
          NULL != n;
@@ -548,6 +558,68 @@ void wlmaker_scroll_drag_end(
     _drop(&to_ptr->s, &ctx, to_ptr->view, (long)(intptr_t)w, width, x, y);
     to_ptr->keep_view = false;
     _strip_activate(to_ptr);
+}
+
+/* ------------------------------------------------------------------------- */
+void wlmaker_scroll_swipe(
+    wlmaker_scroll_t *scroll_ptr,
+    struct wlr_output *wlr_output_ptr,
+    double by)
+{
+    strip_t *strip_ptr = scroll_ptr->swipe_strip_ptr;
+    if (NULL == strip_ptr) {
+        wlmtk_workspace_t *ws_ptr = wlmtk_desktop_get_shown_workspace(
+            scroll_ptr->server_ptr->desktop_ptr, wlr_output_ptr);
+        if (!scroll_ptr->active || NULL == ws_ptr) return;
+        strip_ptr = _strip(scroll_ptr, ws_ptr, wlr_output_ptr, false);
+        if (NULL == strip_ptr || 0 == strip_ptr->s.ncol) return;
+        scroll_ptr->swipe_strip_ptr = strip_ptr;
+        // Takes over where an animation has the windows.
+        scroll_window_t *w =
+            (scroll_window_t*)(intptr_t)wz_scroll_active_id(&strip_ptr->s);
+        if (NULL != strip_ptr->clock_output_ptr) {
+            strip_ptr->view += w->rect.x - w->x;
+        }
+    }
+    struct wlr_output *o = _strip_output(strip_ptr);
+    if (NULL == o) return;
+    wz_view_ctx ctx = _strip_ctx(strip_ptr, o);
+    int col;
+    double first = wz_view_snap(&strip_ptr->s, &ctx, -1e9, &col);
+    double last = wz_view_snap(&strip_ptr->s, &ctx, 1e9, &col);
+    double view = BS_MAX(
+        BS_MIN(first, strip_ptr->view),
+        BS_MIN(strip_ptr->view + by, BS_MAX(last, strip_ptr->view)));
+    strip_ptr->keep_view = true;
+    if (NULL == strip_ptr->clock_output_ptr) {
+        _strip_start(strip_ptr, o);
+    } else if (view != strip_ptr->view) {
+        wlr_output_schedule_frame(o);
+    }
+    strip_ptr->view = view;
+}
+
+/* ------------------------------------------------------------------------- */
+void wlmaker_scroll_swipe_end(wlmaker_scroll_t *scroll_ptr, double speed)
+{
+    strip_t *strip_ptr = scroll_ptr->swipe_strip_ptr;
+    scroll_ptr->swipe_strip_ptr = NULL;
+    struct wlr_output *o = NULL != strip_ptr ? _strip_output(strip_ptr) : NULL;
+    if (NULL == o || 0 == strip_ptr->s.ncol) return;
+
+    wz_scroll *s = &strip_ptr->s;
+    wz_view_ctx ctx = _strip_ctx(strip_ptr, o);
+    int col;
+    double view = wz_view_snap(
+        s, &ctx, strip_ptr->view + SWIPE_INERTIA * speed, &col);
+    if (col != s->active) {
+        wz_scroll_activate(s, s->col[col].id[s->col[col].active]);
+        _strip_activate(strip_ptr);
+    }
+    strip_ptr->view = view;
+    strip_ptr->keep_view = true;
+    strip_ptr->release_speed = fabs(speed);
+    wlmaker_scroll_mark(scroll_ptr);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1073,6 +1145,9 @@ void _strip_destroy(strip_t *strip_ptr)
     if (scroll_ptr->drag_strip_ptr == strip_ptr) {
         scroll_ptr->drag_strip_ptr = NULL;
     }
+    if (scroll_ptr->swipe_strip_ptr == strip_ptr) {
+        scroll_ptr->swipe_strip_ptr = NULL;
+    }
     for (bs_dllist_node_t *n = scroll_ptr->windows.head_ptr;
          NULL != n;
          n = n->next_ptr) {
@@ -1231,7 +1306,8 @@ static void _strip_fit(strip_t *strip_ptr, const wz_view_ctx *ctx_ptr)
         strip_ptr->view += wz_view_col_x(s, ctx_ptr, s->active) -
             strip_ptr->anchor_x;
     }
-    if (!strip_ptr->keep_view) {
+    if (!strip_ptr->keep_view &&
+        strip_ptr != strip_ptr->scroll_ptr->swipe_strip_ptr) {
         strip_ptr->view = wz_view_fit(
             s, ctx_ptr, strip_ptr->view,
             wz_scroll_find(s, strip_ptr->anchor_id, NULL));
@@ -1243,7 +1319,7 @@ static void _strip_fit(strip_t *strip_ptr, const wz_view_ctx *ctx_ptr)
 }
 
 /** Has the output's frames drive the strip. */
-static void _strip_start(strip_t *strip_ptr, struct wlr_output *wlr_output_ptr)
+void _strip_start(strip_t *strip_ptr, struct wlr_output *wlr_output_ptr)
 {
     strip_ptr->start_msec = bs_mono_nsec() / 1e6;
     strip_ptr->frame_msec = strip_ptr->start_msec;
@@ -1406,9 +1482,19 @@ void _strip_arrange(strip_t *strip_ptr, bool animate)
         o->enabled && wlmtk_workspace_shown(strip_ptr->workspace_ptr);
     int shift = (int)lround(strip_ptr->view - strip_ptr->placed_view);
     strip_ptr->placed_view = strip_ptr->view;
+    strip_ptr->duration_msec = scroll_ptr->cfg_ptr->live.duration_ms;
+    if (0 < strip_ptr->release_speed) {
+        // Has it slow down from the speed of the fingers.
+        strip_ptr->duration_msec = BS_MAX(
+            strip_ptr->duration_msec,
+            BS_MIN(3 * strip_ptr->duration_msec,
+                   3e3 * abs(shift) / strip_ptr->release_speed));
+        strip_ptr->release_speed = 0;
+    }
     bool bound = NULL != wlmtk_workspace_get_wlr_output(
         strip_ptr->workspace_ptr);
-    bool held = 0 != strip_ptr->edge_speed;
+    bool held = 0 != strip_ptr->edge_speed ||
+        strip_ptr == scroll_ptr->swipe_strip_ptr;
     bool moves = false;
 
     const wz_view_item *item_ptr = scroll_ptr->items_ptr;
@@ -2013,15 +2099,21 @@ void _handle_frame(struct wl_listener *listener_ptr, __UNUSED__ void *data_ptr)
         return;
     }
 
-    double duration = scroll_ptr->cfg_ptr->live.duration_ms;
+    if (strip_ptr == scroll_ptr->swipe_strip_ptr) {
+        if (strip_ptr->view != strip_ptr->placed_view) {
+            _strip_arrange(strip_ptr, false);
+        }
+        return;
+    }
+
     double elapsed = now - strip_ptr->start_msec;
-    if (elapsed >= duration) {
+    if (elapsed >= strip_ptr->duration_msec) {
         _strip_settle(strip_ptr);
         return;
     }
     struct wlr_box area = wlmtk_desktop_get_usable_area(
         scroll_ptr->server_ptr->desktop_ptr, o);
-    _strip_show(strip_ptr, &area, elapsed / duration, false);
+    _strip_show(strip_ptr, &area, elapsed / strip_ptr->duration_msec, false);
     wlr_output_schedule_frame(o);
 }
 
