@@ -378,7 +378,6 @@ bool wlmtk_element_pointer_motion(
     element_ptr->last_pointer_motion_event = *motion_event_ptr;
 
     if (NULL == element_ptr->vmt.pointer_accepts_motion) return false;
-    if (!element_ptr->visible) return false;
 
     // Clipped away: Not under the pointer. A grab (eg. selecting text, with
     // the button held) goes on, though.
@@ -387,7 +386,7 @@ bool wlmtk_element_pointer_motion(
         (NULL == element_ptr->parent_container_ptr ||
          element_ptr->parent_container_ptr->pointer_grab_element_ptr !=
          element_ptr);
-    bool inside = !hidden &&
+    bool inside = element_ptr->visible && !hidden &&
         BS_ASSERT_NOTNULL(element_ptr->vmt.pointer_accepts_motion)(
             element_ptr, motion_event_ptr);
 
