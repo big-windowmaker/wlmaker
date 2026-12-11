@@ -1079,6 +1079,11 @@ wlmaker_scroll_result_t wlmaker_scroll_command(
     } else if (0 == strcmp(op_ptr, "consume")) {
         if (WZ_LEFT != dir && WZ_RIGHT != dir) return WLMAKER_SCROLL_INVALID;
         changed = wz_scroll_consume(s, dir);
+    } else if (0 == strcmp(op_ptr, "join")) {
+        // Into the column on that side, or out of its own towards it.
+        if (WZ_LEFT != dir && WZ_RIGHT != dir) return WLMAKER_SCROLL_INVALID;
+        changed = 1 < s->col[s->active].n ?
+            wz_scroll_move(s, dir, width) : wz_scroll_consume(s, dir);
     } else if (0 == strcmp(op_ptr, "expel")) {
         changed = wz_scroll_expel(s, width);
     } else if (0 == strcmp(op_ptr, "tabbed")) {

@@ -51,6 +51,12 @@ void wlmaker_zones_destroy(wlmaker_zones_t *zones_ptr);
 void wlmaker_zones_reload(wlmaker_zones_t *zones_ptr);
 
 /**
+ * @return The key bindings of the configured profile, a plist of the form of
+ * 'KeyBindings'. NULL if there are none.
+ */
+const char *wlmaker_zones_key_profile(const wlmaker_zones_t *zones_ptr);
+
+/**
  * Runs a command, as by the `Zones` action or the socket: eg. "zones
  * toggle", "layout next", "move left", "snap 2", "restore", "status".
  *

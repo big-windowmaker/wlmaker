@@ -124,6 +124,19 @@ wlmaker_action_handle_t *wlmaker_action_bind_keys(
     bspl_dict_t *keybindings_dict_ptr,
     bool add_logo);
 
+/**
+ * Binds further actions to the handle. A key it already binds keeps its
+ * action.
+ *
+ * @param handle_ptr
+ * @param keybindings_dict_ptr
+ *
+ * @return true if all of them were bound.
+ */
+bool wlmaker_action_bind_more_keys(
+    wlmaker_action_handle_t *handle_ptr,
+    bspl_dict_t *keybindings_dict_ptr);
+
 struct wlr_pointer_axis_event;
 
 /**

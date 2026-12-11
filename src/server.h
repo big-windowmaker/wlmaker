@@ -291,6 +291,20 @@ void wlmaker_server_destroy(wlmaker_server_t *server_ptr);
 bool wlmaker_server_reload(wlmaker_server_t *server_ptr);
 
 /**
+ * Binds the keys of the configuration's 'KeyBindings', and those of the
+ * zones' key profile it leaves free. They replace the current bindings, if
+ * the configuration's all bind.
+ *
+ * @param server_ptr
+ * @param config_dict_ptr
+ *
+ * @return false if the current bindings were kept.
+ */
+bool wlmaker_server_bind_keys(
+    wlmaker_server_t *server_ptr,
+    bspl_dict_t *config_dict_ptr);
+
+/**
  * Window Maker's mouse action on the root window (WPrefs > Mouse), from
  * the `RootMouse` dict of the configuration (`DisableActions`,
  * `LeftButton`, `MiddleButton`, `RightButton`, `BackwardButton`,

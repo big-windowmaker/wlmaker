@@ -29,6 +29,8 @@ wlmaker_zones_t *wlmaker_zones_create(
     __UNUSED__ struct _wlmaker_server_t *server_ptr) { return NULL; }
 void wlmaker_zones_destroy(__UNUSED__ wlmaker_zones_t *zones_ptr) {}
 void wlmaker_zones_reload(__UNUSED__ wlmaker_zones_t *zones_ptr) {}
+const char *wlmaker_zones_key_profile(
+    __UNUSED__ const wlmaker_zones_t *zones_ptr) { return NULL; }
 void wlmaker_zones_command(__UNUSED__ wlmaker_zones_t *zones_ptr,
                            __UNUSED__ const char *cmd_ptr,
                            char *out_ptr, size_t out_len)
@@ -319,6 +321,8 @@ struct _wlmaker_zones_t {
     struct wl_event_source    *events_source_ptr;
     /** What the subscribers were last told. */
     zones_digest_t            digest;
+    /** Idle source: Binds the keys of another profile. NULL if none due. */
+    struct wl_event_source    *keys_source_ptr;
     /** Timer: Relayout of the tiling, coalesced. */
     struct wl_event_source    *tile_timer_ptr;
     /** Timer: Hides a preview. */
@@ -3010,15 +3014,17 @@ static void _match_name(bs_dllist_node_t *dlnode_ptr, void *ud_ptr)
 
 /**
  * @return The workspace for a word: next, previous, first, last, its number,
- * its name, or "new" (one more, below the current). NULL if there is none.
+ * its name, or "new" or "new-above" (one more, below or above the current).
+ * NULL if there is none.
  */
 static wlmtk_workspace_t *_workspace_target(wlmaker_zones_t *zones_ptr, const char *word_ptr)
 {
     wlmtk_desktop_t *desktop_ptr = zones_ptr->server_ptr->desktop_ptr;
     wlmtk_workspace_t *ws_ptr = wlmtk_desktop_get_current_workspace(desktop_ptr);
     if (NULL == word_ptr || '\0' == *word_ptr) return NULL;
-    if (0 == strcmp(word_ptr, "new")) {
-        return wlmaker_dynamic_workspaces_insert(zones_ptr->dynamic_ptr, true);
+    bool above = 0 == strcmp(word_ptr, "new-above");
+    if (above || 0 == strcmp(word_ptr, "new")) {
+        return wlmaker_dynamic_workspaces_insert(zones_ptr->dynamic_ptr, !above);
     }
     bool next = 0 == strcmp(word_ptr, "next");
     if (next || 0 == strcmp(word_ptr, "previous")) {
@@ -3075,7 +3081,7 @@ static void _workspace_list(wlmaker_zones_t *zones_ptr, char *out_ptr, size_t ou
 
 /**
  * Commands on workspaces: list; next|previous|first|last|N|NAME;
- * move-window|move-column TARGET|new; add above|below; move up|down;
+ * move-window|move-column TARGET|new|new-above; add above|below; move up|down;
  * to-monitor DIRECTION; name [NAME].
  *
  * @return false if there is no such command, or it cannot be done.
@@ -3125,7 +3131,8 @@ static bool _workspace_command(wlmaker_zones_t *zones_ptr, char *op_ptr,
     } else if (NULL != arg_ptr) {
         arg_ptr[-1] = ' ';  // A name with spaces.
     }
-    if (NULL != op_ptr && 0 == strcmp(op_ptr, "new")) return false;
+    if (NULL != op_ptr && (0 == strcmp(op_ptr, "new") ||
+                           0 == strcmp(op_ptr, "new-above"))) return false;
     wlmtk_workspace_t *ws_ptr = _workspace_target(zones_ptr, op_ptr);
     if (NULL != ws_ptr) _go_to(zones_ptr, ws_ptr, NULL);
     return NULL != ws_ptr;
@@ -3563,7 +3570,7 @@ void wlmaker_zones_command(wlmaker_zones_t *zones_ptr,
     } else if (0 == strcmp(buf, "scroll") || 0 == strcmp(buf, "column")) {
         // Scrolling: scroll left|right|up|down|first|last|N|center|view-left|
         // view-right|by PX; column next|previous|move-left|move-right|
-        // move left|right|first|last|N|merge|split|center|full|expand|
+        // move left|right|first|last|N|merge|join|split|center|full|expand|
         // tabbed on|off|toggle|width N%|+|-|height N%|+|-|auto|equal.
         char op[32] = "", a2[32] = "";
         if (NULL != arg_ptr) sscanf(arg_ptr, "%31s %31s", op, a2);
@@ -3586,6 +3593,8 @@ void wlmaker_zones_command(wlmaker_zones_t *zones_ptr,
             a = op + 5;
         } else if (0 == strcmp(op, "merge")) {
             o = "consume";
+            a = a2[0] ? a2 : "left";
+        } else if (0 == strcmp(op, "join")) {
             a = a2[0] ? a2 : "left";
         } else if (0 == strcmp(op, "split")) {
             o = "expel";
@@ -3999,7 +4008,76 @@ static int _wlmaker_zones_handle_listen(int fd, __UNUSED__ uint32_t mask, void *
     return 0;
 }
 
+/* == Key profiles ========================================================= */
+
+/** The keys of Niri's defaults, and a few of the wheel, for our commands. */
+#define NIRI_KEYS \
+    "\"Logo+Left\"=(Zones,\"focus left\");" \
+    "\"Logo+Right\"=(Zones,\"focus right\");" \
+    "\"Logo+Up\"=(Zones,\"focus up\");" \
+    "\"Logo+Down\"=(Zones,\"focus down\");" \
+    "\"Logo+Home\"=(Zones,\"scroll first\");" \
+    "\"Logo+End\"=(Zones,\"scroll last\");" \
+    "\"Logo+bracketleft\"=(Zones,\"column join left\");" \
+    "\"Logo+bracketright\"=(Zones,\"column join right\");" \
+    "\"Logo+period\"=(Zones,\"column split\");" \
+    "\"Logo+C\"=(Zones,\"column center\");" \
+    "\"Logo+minus\"=(Zones,\"column width -10%\");" \
+    "\"Logo+equal\"=(Zones,\"column width +10%\");" \
+    "\"Logo+Shift+minus\"=(Zones,\"column height -10%\");" \
+    "\"Logo+Shift+equal\"=(Zones,\"column height +10%\");" \
+    "\"Logo+U\"=(Zones,\"workspace next\");" \
+    "\"Logo+I\"=(Zones,\"workspace previous\");" \
+    "\"Logo+Ctrl+U\"=(Zones,\"workspace move-column next\");" \
+    "\"Logo+Ctrl+I\"=(Zones,\"workspace move-column previous\");" \
+    "\"Logo+Shift+Page_Down\"=(Zones,\"workspace move down\");" \
+    "\"Logo+Shift+Page_Up\"=(Zones,\"workspace move up\");" \
+    "\"Logo+Q\"=WindowClose;" \
+    "\"Logo+WheelDown\"=(Zones,\"workspace next\");" \
+    "\"Logo+WheelUp\"=(Zones,\"workspace previous\");" \
+    "\"Logo+Ctrl+WheelDown\"=(Zones,\"workspace move-column next\");" \
+    "\"Logo+Ctrl+WheelUp\"=(Zones,\"workspace move-column previous\");" \
+    "\"Logo+WheelRight\"=(Zones,\"focus right\");" \
+    "\"Logo+WheelLeft\"=(Zones,\"focus left\");" \
+    "\"Logo+Shift+WheelDown\"=(Zones,\"focus right\");" \
+    "\"Logo+Shift+WheelUp\"=(Zones,\"focus left\");"
+
+/** Binds the keys. An idle: The binding that had the file read is replaced. */
+static void _bind_keys(void *ud_ptr)
+{
+    wlmaker_zones_t *zones_ptr = ud_ptr;
+    zones_ptr->keys_source_ptr = NULL;
+    wlmaker_server_bind_keys(
+        zones_ptr->server_ptr, zones_ptr->server_ptr->config_dict_ptr);
+}
+
+/** Has the keys bound, once the current event is handled. */
+static void _bind_keys_later(wlmaker_zones_t *zones_ptr)
+{
+    if (NULL != zones_ptr->keys_source_ptr) return;
+    zones_ptr->keys_source_ptr = wl_event_loop_add_idle(
+        wl_display_get_event_loop(zones_ptr->server_ptr->wl_display_ptr),
+        _bind_keys, zones_ptr);
+}
+
 /* == Exported methods ===================================================== */
+
+/* ------------------------------------------------------------------------- */
+const char *wlmaker_zones_key_profile(const wlmaker_zones_t *zones_ptr)
+{
+    if (NULL == zones_ptr) return NULL;
+    switch (zones_ptr->cfg.live.keys) {
+    case WZ_KEYS_NIRI:
+        return "{" NIRI_KEYS "}";
+    case WZ_KEYS_NIRI_WS:
+        return "{" NIRI_KEYS
+            "\"Alt+W\"=(Zones,\"workspace previous\");"
+            "\"Alt+S\"=(Zones,\"workspace next\");}";
+    case WZ_KEYS_DEFAULT:
+    default:
+        return NULL;
+    }
+}
 
 /* ------------------------------------------------------------------------- */
 wlmaker_zones_t *wlmaker_zones_create(wlmaker_server_t *server_ptr)
@@ -4127,6 +4205,7 @@ wlmaker_zones_t *wlmaker_zones_create(wlmaker_server_t *server_ptr)
         }
     }
     _wlmaker_zones_tile_mark(zones_ptr);
+    if (WZ_KEYS_DEFAULT != zones_ptr->cfg.live.keys) _bind_keys_later(zones_ptr);
     return zones_ptr;
 }
 
@@ -4169,6 +4248,9 @@ void wlmaker_zones_destroy(wlmaker_zones_t *zones_ptr)
     if (NULL != zones_ptr->events_source_ptr) {
         wl_event_source_remove(zones_ptr->events_source_ptr);
     }
+    if (NULL != zones_ptr->keys_source_ptr) {
+        wl_event_source_remove(zones_ptr->keys_source_ptr);
+    }
     wlmtk_util_disconnect_listener(&zones_ptr->focus_change_listener);
     wlmtk_util_disconnect_listener(&zones_ptr->output_layout_change_listener);
     wlmtk_util_disconnect_listener(&zones_ptr->usable_area_listener);
@@ -4210,6 +4292,7 @@ void wlmaker_zones_reload(wlmaker_zones_t *zones_ptr)
         wz_config_free(&c);
         return;
     }
+    if (c.live.keys != zones_ptr->cfg.live.keys) _bind_keys_later(zones_ptr);
     wz_config_free(&zones_ptr->cfg);
     zones_ptr->cfg = c;
     wz_theme_load(&zones_ptr->theme, NULL);

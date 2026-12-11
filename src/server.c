@@ -57,6 +57,7 @@
 #include "workspace_manager.h"
 #include "toplevel_tracker.h"
 #include "xdg_toplevel.h"
+#include "zones.h"
 
 /* == Declarations ========================================================= */
 
@@ -512,21 +513,7 @@ bool wlmaker_server_reload(wlmaker_server_t *server_ptr)
     }
     bool rv = true;
 
-    // Key bindings: The new ones replace the current, if they all bind.
-    wlmaker_action_handle_t *handle_ptr = wlmaker_action_bind_keys(
-        server_ptr,
-        bspl_dict_get_dict(config_dict_ptr, wlmaker_action_config_dict_key),
-        server_ptr->options_ptr->bind_with_logo);
-    if (NULL == handle_ptr) {
-        bs_log(BS_WARNING, "Failed to bind keys, keeping the key bindings.");
-        rv = false;
-    } else {
-        if (NULL != server_ptr->action_handle_ptr) {
-            wlmaker_action_unbind_keys(server_ptr->action_handle_ptr);
-        }
-        server_ptr->action_handle_ptr = handle_ptr;
-    }
-
+    if (!wlmaker_server_bind_keys(server_ptr, config_dict_ptr)) rv = false;
     if (!wlmim_input_manager_reconfigure(
             server_ptr->input_manager_ptr, config_dict_ptr)) rv = false;
     if (!wlmbe_zoom_configure(
@@ -575,6 +562,36 @@ bool wlmaker_server_reload(wlmaker_server_t *server_ptr)
     if (!wlmaker_root_menu_reload(
             server_ptr, server_ptr->root_menu_fname_ptr)) rv = false;
     return rv;
+}
+
+/* ------------------------------------------------------------------------- */
+bool wlmaker_server_bind_keys(
+    wlmaker_server_t *server_ptr,
+    bspl_dict_t *config_dict_ptr)
+{
+    wlmaker_action_handle_t *handle_ptr = wlmaker_action_bind_keys(
+        server_ptr,
+        bspl_dict_get_dict(config_dict_ptr, wlmaker_action_config_dict_key),
+        server_ptr->options_ptr->bind_with_logo);
+    if (NULL == handle_ptr) {
+        bs_log(BS_WARNING, "Failed to bind keys, keeping the key bindings.");
+        return false;
+    }
+
+    const char *profile_ptr = wlmaker_zones_key_profile(server_ptr->zones_ptr);
+    if (NULL != profile_ptr) {
+        bspl_object_t *object_ptr = bspl_create_object_from_plist_string(
+            profile_ptr);
+        wlmaker_action_bind_more_keys(
+            handle_ptr, BS_ASSERT_NOTNULL(bspl_dict_from_object(object_ptr)));
+        bspl_object_unref(object_ptr);
+    }
+
+    if (NULL != server_ptr->action_handle_ptr) {
+        wlmaker_action_unbind_keys(server_ptr->action_handle_ptr);
+    }
+    server_ptr->action_handle_ptr = handle_ptr;
+    return true;
 }
 
 /* ------------------------------------------------------------------------- */

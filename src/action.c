@@ -222,15 +222,22 @@ wlmaker_action_handle_t *wlmaker_action_bind_keys(
     handle_ptr->server_ptr = server_ptr;
     handle_ptr->add_logo = add_logo;
 
-    if (bspl_dict_foreach(
-            keybindings_dict_ptr,
-            _wlmaker_keybindings_bind_item,
-            handle_ptr)) {
+    if (wlmaker_action_bind_more_keys(handle_ptr, keybindings_dict_ptr)) {
         return handle_ptr;
     }
 
     wlmaker_action_unbind_keys(handle_ptr);
     return NULL;
+}
+
+/* ------------------------------------------------------------------------- */
+bool wlmaker_action_bind_more_keys(
+    wlmaker_action_handle_t *handle_ptr,
+    bspl_dict_t *keybindings_dict_ptr)
+{
+    // The bindings are looked up in the order they were bound.
+    return bspl_dict_foreach(
+        keybindings_dict_ptr, _wlmaker_keybindings_bind_item, handle_ptr);
 }
 
 /* ------------------------------------------------------------------------- */
