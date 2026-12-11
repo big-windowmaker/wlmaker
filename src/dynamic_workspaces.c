@@ -55,6 +55,11 @@ struct _wlmaker_dynamic_workspaces_t {
     wlmaker_scroll_t          *scroll_ptr;
     /** Whether the workspaces are dynamic. */
     bool                      active;
+    /**
+     * Whether they span all outputs, instead of each output having its own.
+     * They belong to no output then, and there is one view, for all of them.
+     */
+    bool                      spanning;
     /** The overview shows the windows: They are not clipped while moving. */
     bool                      overview;
 
@@ -84,13 +89,19 @@ typedef struct {
     wlmtk_workspace_t         *workspace_ptr;
     /** It has a name of its own, and stays when empty. */
     bool                      named;
-    /** Name of the output it belongs to, even while that is gone. */
+    /**
+     * Name of the output it belongs to, even while that is gone. NULL if the
+     * workspaces are spanning the outputs.
+     */
     char                      *home_name_ptr;
     /** Whether it was shown when that output went. */
     bool                      was_shown;
 } entry_t;
 
-/** An output, and which part of its column of workspaces it shows. */
+/**
+ * An output, and which part of its column of workspaces it shows. If these are
+ * spanning: The output that has the frames, for all outputs.
+ */
 typedef struct {
     /** Element of @ref _wlmaker_dynamic_workspaces_t::views. */
     bs_dllist_node_t          dlnode;
@@ -280,6 +291,7 @@ static void _entry_destroy(
 /** Has the workspace belong to the output. Returns false if out of memory. */
 static bool _set_home(entry_t *entry_ptr, struct wlr_output *wlr_output_ptr)
 {
+    if (NULL == wlr_output_ptr) return true;
     if (NULL != entry_ptr->home_name_ptr &&
         0 == strcmp(entry_ptr->home_name_ptr, wlr_output_ptr->name)) {
         return true;
@@ -291,7 +303,7 @@ static bool _set_home(entry_t *entry_ptr, struct wlr_output *wlr_output_ptr)
     return true;
 }
 
-/** Binds the workspace to the output, which becomes its home. */
+/** Binds the workspace to the output, if any, which becomes its home. */
 static entry_t *_adopt(
     wlmaker_dynamic_workspaces_t *dw_ptr,
     wlmtk_workspace_t *workspace_ptr,
@@ -404,9 +416,18 @@ static view_t *_view(
          NULL != n;
          n = n->next_ptr) {
         view_t *view_ptr = BS_CONTAINER_OF(n, view_t, dlnode);
-        if (view_ptr->wlr_output_ptr == wlr_output_ptr) return view_ptr;
+        if (dw_ptr->spanning ||
+            view_ptr->wlr_output_ptr == wlr_output_ptr) return view_ptr;
     }
     return NULL;
+}
+
+/** Returns the workspaces the view moves. */
+static group_t _view_group(const view_t *view_ptr)
+{
+    return _group(
+        view_ptr->dw_ptr,
+        view_ptr->dw_ptr->spanning ? NULL : view_ptr->wlr_output_ptr);
 }
 
 /** Has the workspaces of the output where the view's position wants them. */
@@ -415,8 +436,8 @@ static void _view_show(view_t *view_ptr)
     struct wlr_box box;
     wlr_output_layout_get_box(
         view_ptr->dw_ptr->server_ptr->wlr_output_layout_ptr,
-        view_ptr->wlr_output_ptr, &box);
-    group_t group = _group(view_ptr->dw_ptr, view_ptr->wlr_output_ptr);
+        view_ptr->dw_ptr->spanning ? NULL : view_ptr->wlr_output_ptr, &box);
+    group_t group = _view_group(view_ptr);
     bool moving = (view_ptr->held || 0 != view_ptr->start_nsec) &&
         !view_ptr->dw_ptr->overview;
 
@@ -453,7 +474,7 @@ static void _view_settle(view_t *view_ptr)
         // Workspaces that had to stay while moving may go.
         wlmaker_scroll_mark(view_ptr->dw_ptr->scroll_ptr);
     }
-    group_t group = _group(view_ptr->dw_ptr, view_ptr->wlr_output_ptr);
+    group_t group = _view_group(view_ptr);
     view_ptr->position = BS_MAX(0, _index(&group, view_ptr->shown_ptr));
 }
 
@@ -493,6 +514,18 @@ static view_t *_view_create(
         _handle_output_destroy);
     bs_dllist_push_back(&dw_ptr->views, &view_ptr->dlnode);
     return view_ptr;
+}
+
+/** Has a view for every output, or one for all if the workspaces span them. */
+static void _create_views(wlmaker_dynamic_workspaces_t *dw_ptr)
+{
+    struct wlr_output_layout_output *lo_ptr;
+    wl_list_for_each(
+        lo_ptr, &dw_ptr->server_ptr->wlr_output_layout_ptr->outputs, link) {
+        if (NULL == _view(dw_ptr, lo_ptr->output)) {
+            _view_create(dw_ptr, lo_ptr->output);
+        }
+    }
 }
 
 /** Removes the view of an output. */
@@ -564,6 +597,7 @@ static void _drop_stale_entries(wlmaker_dynamic_workspaces_t *dw_ptr)
  */
 static void _house(wlmaker_dynamic_workspaces_t *dw_ptr)
 {
+    if (dw_ptr->spanning) return;
     wlmtk_desktop_t *desktop_ptr = dw_ptr->server_ptr->desktop_ptr;
     struct wlr_output_layout *layout_ptr =
         dw_ptr->server_ptr->wlr_output_layout_ptr;
@@ -689,6 +723,41 @@ void wlmaker_dynamic_workspaces_destroy(wlmaker_dynamic_workspaces_t *dw_ptr)
     free(dw_ptr);
 }
 
+/**
+ * Has the windows on the other outputs go to workspaces there, of the same
+ * numbers as the spanning ones they are in.
+ *
+ * @param dw_ptr
+ * @param spanning_ptr
+ * @param shown               Index of the workspace shown.
+ * @param primary_ptr         The output that gets the spanning workspaces.
+ */
+static void _spread(
+    wlmaker_dynamic_workspaces_t *dw_ptr,
+    const group_t *spanning_ptr,
+    int shown,
+    struct wlr_output *primary_ptr)
+{
+    struct wlr_output_layout_output *lo_ptr;
+    wl_list_for_each(
+        lo_ptr, &dw_ptr->server_ptr->wlr_output_layout_ptr->outputs, link) {
+        if (lo_ptr->output == primary_ptr) continue;
+        for (int i = 0; i < spanning_ptr->size; ++i) {
+            wlmtk_workspace_t *workspace_ptr = _workspace_numbered(
+                dw_ptr, lo_ptr->output, i + 1);
+            if (NULL == workspace_ptr) break;
+            _transfer_windows(
+                spanning_ptr->workspaces[i], workspace_ptr, lo_ptr->output);
+        }
+        wlmtk_workspace_t *workspace_ptr = _workspace_numbered(
+            dw_ptr, lo_ptr->output, shown + 1);
+        if (NULL != workspace_ptr) {
+            wlmtk_desktop_show_workspace(
+                dw_ptr->server_ptr->desktop_ptr, workspace_ptr);
+        }
+    }
+}
+
 /* ------------------------------------------------------------------------- */
 void wlmaker_dynamic_workspaces_enter(wlmaker_dynamic_workspaces_t *dw_ptr)
 {
@@ -715,23 +784,13 @@ void wlmaker_dynamic_workspaces_enter(wlmaker_dynamic_workspaces_t *dw_ptr)
         dw_ptr->names_size = i + 1;
     }
     dw_ptr->active = true;
+    dw_ptr->spanning = dw_ptr->cfg_ptr->live.joined;
 
-    struct wlr_output_layout_output *lo_ptr;
-    wl_list_for_each(lo_ptr, &layout_ptr->outputs, link) {
-        if (NULL == _view_create(dw_ptr, lo_ptr->output)) continue;
-        if (lo_ptr->output == primary_ptr) continue;
-        for (int i = 0; i < spanning.size; ++i) {
-            wlmtk_workspace_t *workspace_ptr = _workspace_numbered(
-                dw_ptr, lo_ptr->output, i + 1);
-            if (NULL == workspace_ptr) break;
-            _transfer_windows(
-                spanning.workspaces[i], workspace_ptr, lo_ptr->output);
-        }
-        wlmtk_workspace_t *workspace_ptr = _workspace_numbered(
-            dw_ptr, lo_ptr->output, shown + 1);
-        if (NULL != workspace_ptr) {
-            wlmtk_desktop_show_workspace(desktop_ptr, workspace_ptr);
-        }
+    _create_views(dw_ptr);
+    if (dw_ptr->spanning) {
+        primary_ptr = NULL;
+    } else {
+        _spread(dw_ptr, &spanning, shown, primary_ptr);
     }
     for (int i = 0; i < spanning.size; ++i) {
         entry_t *entry_ptr = _adopt(
@@ -740,6 +799,10 @@ void wlmaker_dynamic_workspaces_enter(wlmaker_dynamic_workspaces_t *dw_ptr)
             entry_ptr->named = i < dw_ptr->names_size &&
                 _is_name(dw_ptr->names[i], i + 1);
         }
+    }
+    if (dw_ptr->spanning) {
+        _sync_views(dw_ptr);
+        return;
     }
     for (bs_dllist_node_t *n = dw_ptr->remembered.head_ptr;
          NULL != n;
@@ -764,17 +827,14 @@ void wlmaker_dynamic_workspaces_enter(wlmaker_dynamic_workspaces_t *dw_ptr)
     _sync_views(dw_ptr);
 }
 
-/* ------------------------------------------------------------------------- */
-void wlmaker_dynamic_workspaces_leave(wlmaker_dynamic_workspaces_t *dw_ptr)
+/** Has all windows in the workspaces of one output, and removes the others. */
+static void _gather(
+    wlmaker_dynamic_workspaces_t *dw_ptr,
+    struct wlr_output *primary_ptr)
 {
     wlmtk_desktop_t *desktop_ptr = dw_ptr->server_ptr->desktop_ptr;
     struct wlr_output_layout *layout_ptr =
         dw_ptr->server_ptr->wlr_output_layout_ptr;
-    struct wlr_output *primary_ptr = wlmbe_primary_output(layout_ptr);
-    if (!dw_ptr->active || NULL == primary_ptr) return;
-
-    _house(dw_ptr);
-    _settle_all(dw_ptr);
     wlmtk_workspace_t *current_ptr = wlmtk_desktop_get_current_workspace(
         desktop_ptr);
     wlmtk_window_t *active_ptr = wlmtk_workspace_get_activated_window(
@@ -830,6 +890,24 @@ void wlmaker_dynamic_workspaces_leave(wlmaker_dynamic_workspaces_t *dw_ptr)
             _remove(dw_ptr, group.workspaces[i]);
         }
     }
+}
+
+/* ------------------------------------------------------------------------- */
+void wlmaker_dynamic_workspaces_leave(wlmaker_dynamic_workspaces_t *dw_ptr)
+{
+    wlmtk_desktop_t *desktop_ptr = dw_ptr->server_ptr->desktop_ptr;
+    struct wlr_output_layout *layout_ptr =
+        dw_ptr->server_ptr->wlr_output_layout_ptr;
+    struct wlr_output *primary_ptr = wlmbe_primary_output(layout_ptr);
+    if (!dw_ptr->active || NULL == primary_ptr) return;
+
+    _house(dw_ptr);
+    _settle_all(dw_ptr);
+    if (dw_ptr->spanning) {
+        primary_ptr = NULL;
+    } else {
+        _gather(dw_ptr, primary_ptr);
+    }
 
     // As many as before, unless more are in use.
     while (_group(dw_ptr, primary_ptr).size < dw_ptr->names_size) {
@@ -856,6 +934,7 @@ void wlmaker_dynamic_workspaces_leave(wlmaker_dynamic_workspaces_t *dw_ptr)
     }
     dw_ptr->active = false;
     _clear(dw_ptr);
+    dw_ptr->spanning = false;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -866,6 +945,62 @@ bool wlmaker_dynamic_workspaces_active(
 }
 
 /* ------------------------------------------------------------------------- */
+bool wlmaker_dynamic_workspaces_as_configured(
+    const wlmaker_dynamic_workspaces_t *dw_ptr)
+{
+    const wz_scroll_live *live_ptr = &dw_ptr->cfg_ptr->live;
+    return dw_ptr->active == (bool)live_ptr->dynamic &&
+        (!dw_ptr->active || dw_ptr->spanning == (bool)live_ptr->joined);
+}
+
+/**
+ * Adds and removes workspaces, so that there is an empty one at the end.
+ *
+ * @param dw_ptr
+ * @param wlr_output_ptr      The output they are on. NULL: Spanning all.
+ * @param view_ptr            What shows them.
+ */
+static void _refresh_group(
+    wlmaker_dynamic_workspaces_t *dw_ptr,
+    struct wlr_output *wlr_output_ptr,
+    const view_t *view_ptr)
+{
+    bool moving = NULL != view_ptr &&
+        (view_ptr->held || 0 != view_ptr->start_nsec);
+    group_t group = _group(dw_ptr, wlr_output_ptr);
+    bool changed = false;
+    bool spare = false;
+    // The last empty one stays, or the one shown if it is among those.
+    for (int i = group.size - 1; 0 <= i; --i) {
+        wlmtk_workspace_t *workspace_ptr = group.workspaces[i];
+        bool used = !_disposable(dw_ptr, workspace_ptr);
+        if (used) {
+            if (!spare) {
+                _append(dw_ptr, wlr_output_ptr);
+                changed = true;
+            }
+            spare = true;
+        } else if (!spare && 0 < i &&
+                   wlmtk_workspace_shown(group.workspaces[i - 1]) &&
+                   _disposable(dw_ptr, group.workspaces[i - 1]) &&
+                   !moving) {
+            _remove(dw_ptr, workspace_ptr);
+            changed = true;
+        } else if (!spare) {
+            spare = true;
+        } else if (!moving && !wlmtk_workspace_shown(workspace_ptr)) {
+            _remove(dw_ptr, workspace_ptr);
+            changed = true;
+        }
+    }
+    if (0 == group.size) {
+        _append(dw_ptr, wlr_output_ptr);
+        changed = true;
+    }
+    if (changed) _renumber(dw_ptr, wlr_output_ptr);
+}
+
+/* ------------------------------------------------------------------------- */
 void wlmaker_dynamic_workspaces_refresh(wlmaker_dynamic_workspaces_t *dw_ptr)
 {
     struct wl_list *outputs_ptr =
@@ -873,49 +1008,18 @@ void wlmaker_dynamic_workspaces_refresh(wlmaker_dynamic_workspaces_t *dw_ptr)
     if (!dw_ptr->active || wl_list_empty(outputs_ptr)) return;
 
     _drop_stale_entries(dw_ptr);
-    struct wlr_output_layout_output *lo_ptr;
-    wl_list_for_each(lo_ptr, outputs_ptr, link) {
-        if (NULL == _view(dw_ptr, lo_ptr->output)) {
-            _view_create(dw_ptr, lo_ptr->output);
-        }
+    bool had_view = NULL != dw_ptr->views.head_ptr;
+    _create_views(dw_ptr);
+    if (dw_ptr->spanning) {
+        if (!had_view) _sync_views(dw_ptr);
+        _refresh_group(dw_ptr, NULL, _view(dw_ptr, NULL));
+        return;
     }
     _house(dw_ptr);
-
+    struct wlr_output_layout_output *lo_ptr;
     wl_list_for_each(lo_ptr, outputs_ptr, link) {
-        view_t *view_ptr = _view(dw_ptr, lo_ptr->output);
-        bool moving = NULL != view_ptr &&
-            (view_ptr->held || 0 != view_ptr->start_nsec);
-        group_t group = _group(dw_ptr, lo_ptr->output);
-        bool changed = false;
-        bool spare = false;
-        // The last empty one stays, or the one shown if it is among those.
-        for (int i = group.size - 1; 0 <= i; --i) {
-            wlmtk_workspace_t *workspace_ptr = group.workspaces[i];
-            bool used = !_disposable(dw_ptr, workspace_ptr);
-            if (used) {
-                if (!spare) {
-                    _append(dw_ptr, lo_ptr->output);
-                    changed = true;
-                }
-                spare = true;
-            } else if (!spare && 0 < i &&
-                       wlmtk_workspace_shown(group.workspaces[i - 1]) &&
-                       _disposable(dw_ptr, group.workspaces[i - 1]) &&
-                       !moving) {
-                _remove(dw_ptr, workspace_ptr);
-                changed = true;
-            } else if (!spare) {
-                spare = true;
-            } else if (!moving && !wlmtk_workspace_shown(workspace_ptr)) {
-                _remove(dw_ptr, workspace_ptr);
-                changed = true;
-            }
-        }
-        if (0 == group.size) {
-            _append(dw_ptr, lo_ptr->output);
-            changed = true;
-        }
-        if (changed) _renumber(dw_ptr, lo_ptr->output);
+        _refresh_group(
+            dw_ptr, lo_ptr->output, _view(dw_ptr, lo_ptr->output));
     }
 }
 
@@ -928,6 +1032,10 @@ void wlmaker_dynamic_workspaces_outputs_changed(
         view_t *view_ptr = BS_CONTAINER_OF(n, view_t, dlnode);
         n = n->next_ptr;
         if (_present(dw_ptr, view_ptr->wlr_output_ptr)) continue;
+        if (dw_ptr->spanning) {
+            _view_destroy(view_ptr);
+            continue;
+        }
 
         group_t group = _group(dw_ptr, view_ptr->wlr_output_ptr);
         for (int i = 0; i < group.size; ++i) {
@@ -949,12 +1057,18 @@ void wlmaker_dynamic_workspaces_outputs_changed(
     }
 }
 
-/** Returns the output with the current workspace, if these are dynamic. */
-static struct wlr_output *_current_output(wlmaker_dynamic_workspaces_t *dw_ptr)
+/**
+ * Returns the current workspace, if it is a dynamic one with a place among
+ * others. NULL otherwise.
+ */
+static wlmtk_workspace_t *_current(wlmaker_dynamic_workspaces_t *dw_ptr)
 {
     if (!dw_ptr->active) return NULL;
-    return wlmtk_workspace_get_wlr_output(
-        wlmtk_desktop_get_current_workspace(dw_ptr->server_ptr->desktop_ptr));
+    wlmtk_workspace_t *current_ptr = wlmtk_desktop_get_current_workspace(
+        dw_ptr->server_ptr->desktop_ptr);
+    return dw_ptr->spanning ||
+        NULL != wlmtk_workspace_get_wlr_output(current_ptr) ?
+        current_ptr : NULL;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -962,12 +1076,10 @@ wlmtk_workspace_t *wlmaker_dynamic_workspaces_insert(
     wlmaker_dynamic_workspaces_t *dw_ptr,
     bool below)
 {
-    struct wlr_output *o = _current_output(dw_ptr);
-    if (NULL == o) return NULL;
-    wlmtk_workspace_t *current_ptr = wlmtk_desktop_get_current_workspace(
-        dw_ptr->server_ptr->desktop_ptr);
+    wlmtk_workspace_t *current_ptr = _current(dw_ptr);
+    if (NULL == current_ptr) return NULL;
     return wlmaker_dynamic_workspaces_insert_before(
-        dw_ptr, o,
+        dw_ptr, wlmtk_workspace_get_wlr_output(current_ptr),
         below ? wlmtk_desktop_neighbor_workspace(current_ptr, true) :
         current_ptr);
 }
@@ -979,6 +1091,7 @@ wlmtk_workspace_t *wlmaker_dynamic_workspaces_insert_before(
     wlmtk_workspace_t *before_ptr)
 {
     if (!dw_ptr->active) return NULL;
+    if (dw_ptr->spanning) wlr_output_ptr = NULL;
     _settle_all(dw_ptr);
     wlmtk_workspace_t *workspace_ptr = _append(dw_ptr, wlr_output_ptr);
     if (NULL == workspace_ptr) return NULL;
@@ -994,9 +1107,8 @@ bool wlmaker_dynamic_workspaces_reorder(
     wlmaker_dynamic_workspaces_t *dw_ptr,
     bool down)
 {
-    if (NULL == _current_output(dw_ptr)) return false;
-    wlmtk_workspace_t *current_ptr = wlmtk_desktop_get_current_workspace(
-        dw_ptr->server_ptr->desktop_ptr);
+    wlmtk_workspace_t *current_ptr = _current(dw_ptr);
+    if (NULL == current_ptr) return false;
     wlmtk_workspace_t *other_ptr = wlmtk_desktop_neighbor_workspace(
         current_ptr, down);
     if (NULL == other_ptr) return false;
@@ -1020,12 +1132,11 @@ bool wlmaker_dynamic_workspaces_to_output(
     wlmaker_dynamic_workspaces_t *dw_ptr,
     struct wlr_output *wlr_output_ptr)
 {
-    struct wlr_output *from_ptr = _current_output(dw_ptr);
-    if (NULL == from_ptr || NULL == wlr_output_ptr ||
-        from_ptr == wlr_output_ptr) return false;
+    wlmtk_workspace_t *current_ptr = _current(dw_ptr);
+    if (NULL == current_ptr || dw_ptr->spanning) return false;
+    struct wlr_output *from_ptr = wlmtk_workspace_get_wlr_output(current_ptr);
+    if (NULL == wlr_output_ptr || from_ptr == wlr_output_ptr) return false;
     wlmtk_desktop_t *desktop_ptr = dw_ptr->server_ptr->desktop_ptr;
-    wlmtk_workspace_t *current_ptr = wlmtk_desktop_get_current_workspace(
-        desktop_ptr);
     wlmtk_workspace_t *shown_ptr = wlmtk_desktop_get_shown_workspace(
         desktop_ptr, wlr_output_ptr);
     // The output left behind has one to show.
@@ -1055,9 +1166,8 @@ bool wlmaker_dynamic_workspaces_set_name(
     wlmaker_dynamic_workspaces_t *dw_ptr,
     const char *name_ptr)
 {
-    if (NULL == _current_output(dw_ptr)) return false;
-    wlmtk_workspace_t *current_ptr = wlmtk_desktop_get_current_workspace(
-        dw_ptr->server_ptr->desktop_ptr);
+    wlmtk_workspace_t *current_ptr = _current(dw_ptr);
+    if (NULL == current_ptr) return false;
     entry_t *entry_ptr = _entry(dw_ptr, current_ptr);
     if (NULL == entry_ptr) return false;
     if (NULL == name_ptr || '\0' == *name_ptr) {
@@ -1124,7 +1234,7 @@ void wlmaker_dynamic_workspaces_drag(
         view_ptr->held = true;
         view_ptr->held_from = view_ptr->position;
     }
-    int last = _group(dw_ptr, wlr_output_ptr).size - 1;
+    int last = _view_group(view_ptr).size - 1;
     view_ptr->position = BS_MAX(
         0, BS_MIN(view_ptr->held_from + offset, last));
     _view_show(view_ptr);
@@ -1138,7 +1248,7 @@ void wlmaker_dynamic_workspaces_drop(
 {
     view_t *view_ptr = _view(dw_ptr, wlr_output_ptr);
     if (NULL == view_ptr || !view_ptr->held) return;
-    group_t group = _group(dw_ptr, wlr_output_ptr);
+    group_t group = _view_group(view_ptr);
     long i = lround(view_ptr->held_from + offset);
     i = BS_MAX(0, BS_MIN(i, group.size - 1));
     view_ptr->shown_ptr = group.workspaces[i];
@@ -1188,7 +1298,7 @@ void _handle_workspace_changed(
             view_ptr->shown_ptr = shown_ptr;
             _view_start(view_ptr);
         } else if (!moving) {
-            group_t group = _group(dw_ptr, view_ptr->wlr_output_ptr);
+            group_t group = _view_group(view_ptr);
             view_ptr->position = BS_MAX(0, _index(&group, shown_ptr));
         }
     }
@@ -1205,7 +1315,7 @@ void _handle_frame(struct wl_listener *listener_ptr, __UNUSED__ void *data_ptr)
         _view_settle(view_ptr);
         return;
     }
-    group_t group = _group(view_ptr->dw_ptr, view_ptr->wlr_output_ptr);
+    group_t group = _view_group(view_ptr);
     double to = BS_MAX(0, _index(&group, view_ptr->shown_ptr));
     view_ptr->position = to + (view_ptr->from - to) * pow(1.0 - done, 3);
     _view_show(view_ptr);
@@ -1222,6 +1332,7 @@ void _handle_output_destroy(
     wlmaker_dynamic_workspaces_t *dw_ptr = view_ptr->dw_ptr;
     group_t group = _group(dw_ptr, view_ptr->wlr_output_ptr);
     _view_destroy(view_ptr);
+    // Spanning workspaces get another view at the next refresh.
     for (int i = 0; i < group.size; ++i) {
         wlmtk_desktop_set_workspace_output(
             dw_ptr->server_ptr->desktop_ptr, group.workspaces[i], NULL);

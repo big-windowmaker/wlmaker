@@ -2222,15 +2222,12 @@ static bool _keep_all(
 /** Has the scrolling, and its workspaces, as the configuration wants them. */
 static void _scroll_enter(wlmaker_zones_t *zones_ptr)
 {
-    bool dynamic = zones_ptr->cfg.live.dynamic;
-    if (dynamic !=
-        wlmaker_dynamic_workspaces_active(zones_ptr->dynamic_ptr)) {
+    if (!wlmaker_dynamic_workspaces_as_configured(zones_ptr->dynamic_ptr)) {
         // The strips find their windows again, in the other workspaces.
         wlmaker_scroll_leave(zones_ptr->scroll_ptr, _keep_all);
-        if (dynamic) {
+        wlmaker_dynamic_workspaces_leave(zones_ptr->dynamic_ptr);
+        if (zones_ptr->cfg.live.dynamic) {
             wlmaker_dynamic_workspaces_enter(zones_ptr->dynamic_ptr);
-        } else {
-            wlmaker_dynamic_workspaces_leave(zones_ptr->dynamic_ptr);
         }
     }
     if (!wlmaker_scroll_active(zones_ptr->scroll_ptr)) {
@@ -2427,8 +2424,7 @@ void _wlmaker_zones_tile_mark(wlmaker_zones_t *zones_ptr)
 {
     if (zones_ptr->cfg.scroll &&
         wlmaker_scroll_active(zones_ptr->scroll_ptr) &&
-        wlmaker_dynamic_workspaces_active(zones_ptr->dynamic_ptr) ==
-        (bool)zones_ptr->cfg.live.dynamic) {
+        wlmaker_dynamic_workspaces_as_configured(zones_ptr->dynamic_ptr)) {
         wlmaker_scroll_mark(zones_ptr->scroll_ptr);
     } else if (NULL != zones_ptr->tile_timer_ptr) {
         wl_event_source_timer_update(zones_ptr->tile_timer_ptr, 40);
@@ -3075,7 +3071,8 @@ static void _workspace_list(wlmaker_zones_t *zones_ptr, char *out_ptr, size_t ou
                  bs_dllist_size(wlmtk_workspace_get_windows_dllist(ws_ptr)),
                  _field(name_ptr, name, sizeof(name)));
         }
-        if (!wlmaker_dynamic_workspaces_active(zones_ptr->dynamic_ptr)) return;
+        ws_ptr = wlmtk_desktop_get_shown_workspace(desktop_ptr, lo->output);
+        if (NULL == ws_ptr || NULL == wlmtk_workspace_get_wlr_output(ws_ptr)) return;
     }
 }
 

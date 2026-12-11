@@ -59,7 +59,10 @@ void wlmaker_dynamic_workspaces_destroy(wlmaker_dynamic_workspaces_t *dw_ptr);
 /**
  * Gives every output its own workspaces: The existing ones go to the primary
  * output. The windows on another output move to its workspace of the same
- * number. Empty ones stay until @ref wlmaker_dynamic_workspaces_refresh.
+ * number. With the monitors joined in the configuration, the workspaces stay
+ * as they are, spanning all outputs.
+ *
+ * Empty ones stay until @ref wlmaker_dynamic_workspaces_refresh.
  */
 void wlmaker_dynamic_workspaces_enter(wlmaker_dynamic_workspaces_t *dw_ptr);
 
@@ -71,6 +74,13 @@ void wlmaker_dynamic_workspaces_leave(wlmaker_dynamic_workspaces_t *dw_ptr);
 
 /** @return Whether the workspaces are dynamic. */
 bool wlmaker_dynamic_workspaces_active(
+    const wlmaker_dynamic_workspaces_t *dw_ptr);
+
+/**
+ * @return Whether they are as the configuration has it: Otherwise, they have
+ *     to be left and entered again.
+ */
+bool wlmaker_dynamic_workspaces_as_configured(
     const wlmaker_dynamic_workspaces_t *dw_ptr);
 
 /**
@@ -122,7 +132,7 @@ bool wlmaker_dynamic_workspaces_reorder(
 /**
  * Moves the current workspace to another output, and shows it there.
  *
- * @return Whether it moved.
+ * @return Whether it moved. Those spanning all outputs never do.
  */
 bool wlmaker_dynamic_workspaces_to_output(
     wlmaker_dynamic_workspaces_t *dw_ptr,

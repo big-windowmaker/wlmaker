@@ -44,6 +44,8 @@
 #define EDGE_PX 48
 /** Scrolling speed at the very edge, in pixels per second. */
 #define EDGE_SPEED 1500.0
+/** More outputs than any layout has. */
+#define OUTPUTS_MAX 32
 /** A swipe goes on for this long at the speed it was released, in seconds. */
 #define SWIPE_INERTIA 0.3
 
@@ -91,6 +93,10 @@ struct _wlmaker_scroll_t {
     strip_t                   *drag_strip_ptr;
     /** The strip that follows a swipe. */
     strip_t                   *swipe_strip_ptr;
+    /** Of a swipe over joined strips: The way since the last step. */
+    double                    swiped;
+    /** The strip with the focus, at the last layout. */
+    strip_t                   *focused_strip_ptr;
 
     /** Listener for @ref wlmtk_desktop_events_t::window_mapped. */
     struct wl_listener        window_mapped_listener;
@@ -196,6 +202,8 @@ struct _scroll_window_t {
     int                       from_y;
     /** It moved without the client being told its position. */
     bool                      moved;
+    /** It is on its way from the strip of another output: Not clipped. */
+    bool                      crossing;
     /** Size requested last. 0 to request it in any case. */
     int                       requested_width;
     /** See @ref scroll_window_t::requested_width. */
@@ -268,6 +276,11 @@ static bool _strip_set_area(
     const wz_scroll_params *p_ptr,
     int area_width);
 static void _strip_activate(strip_t *strip_ptr);
+static strip_t *_strip_beside(strip_t *strip_ptr, int dir);
+static strip_t *_strip_far(strip_t *strip_ptr, int dir);
+static bool _joined(
+    const wlmaker_scroll_t *scroll_ptr,
+    wlmtk_workspace_t *workspace_ptr);
 static strip_t *_strip_of_active_window(wlmaker_scroll_t *scroll_ptr);
 
 static void _relayout(void *ud_ptr);
@@ -450,6 +463,34 @@ void wlmaker_scroll_drag_begin(
     if (!scroll_ptr->active || NULL == w || NULL == w->strip_ptr) return;
     scroll_ptr->drag_window_ptr = w;
     wlmtk_element_set_clip(wlmtk_window_element(window_ptr), NULL);
+}
+
+/**
+ * Moves the focus within the strip. At its end, it goes on to the strip of
+ * the next output, if these are joined.
+ *
+ * @return Whether the focus moved.
+ */
+static bool _focus(strip_t *strip_ptr, int dir)
+{
+    bool moved = wz_scroll_focus(&strip_ptr->s, dir);
+    if (!moved && (WZ_LEFT == dir || WZ_RIGHT == dir) &&
+        _joined(strip_ptr->scroll_ptr, strip_ptr->workspace_ptr)) {
+        do {
+            strip_ptr = _strip_beside(strip_ptr, dir);
+        } while (NULL != strip_ptr && 0 == strip_ptr->s.ncol);
+        if (NULL == strip_ptr) return false;
+        if (WZ_LEFT == dir) {
+            wz_scroll_focus_last(&strip_ptr->s);
+        } else {
+            wz_scroll_focus_first(&strip_ptr->s);
+        }
+        moved = true;
+    }
+    if (!moved) return false;
+    strip_ptr->keep_view = false;
+    _strip_activate(strip_ptr);
+    return true;
 }
 
 /** Puts the window where a drop at the position has it. */
@@ -682,6 +723,32 @@ void wlmaker_scroll_drag_end(
     _strip_activate(to_ptr);
 }
 
+/**
+ * Has the focus follow a swipe, as no column is between two outputs: One
+ * column for every half of its width.
+ */
+static void _swipe_joined(
+    wlmaker_scroll_t *scroll_ptr,
+    wlmtk_workspace_t *workspace_ptr,
+    struct wlr_output *wlr_output_ptr,
+    double by)
+{
+    scroll_window_t *w = _window(
+        scroll_ptr, wlmtk_workspace_get_activated_window(workspace_ptr),
+        false);
+    strip_t *strip_ptr = NULL != w && NULL != w->strip_ptr ?
+        w->strip_ptr :
+        _strip(scroll_ptr, workspace_ptr, wlr_output_ptr, false);
+    if (NULL == strip_ptr || 0 == strip_ptr->s.ncol) return;
+    const wz_scroll *s = &strip_ptr->s;
+    double step = BS_MAX(1, s->col[s->active].width / 2);
+    scroll_ptr->swiped += by;
+    if (step > fabs(scroll_ptr->swiped)) return;
+    _focus(strip_ptr, 0 < scroll_ptr->swiped ? WZ_RIGHT : WZ_LEFT);
+    scroll_ptr->swiped = 0;
+    wlmaker_scroll_mark(scroll_ptr);
+}
+
 /* ------------------------------------------------------------------------- */
 void wlmaker_scroll_swipe(
     wlmaker_scroll_t *scroll_ptr,
@@ -690,6 +757,10 @@ void wlmaker_scroll_swipe(
     double by)
 {
     strip_t *strip_ptr = scroll_ptr->swipe_strip_ptr;
+    if (NULL != workspace_ptr && _joined(scroll_ptr, workspace_ptr)) {
+        _swipe_joined(scroll_ptr, workspace_ptr, wlr_output_ptr, by);
+        return;
+    }
     if (NULL == strip_ptr) {
         if (!scroll_ptr->active || NULL == workspace_ptr) return;
         strip_ptr = _strip(
@@ -726,6 +797,7 @@ void wlmaker_scroll_swipe_end(wlmaker_scroll_t *scroll_ptr, double speed)
 {
     strip_t *strip_ptr = scroll_ptr->swipe_strip_ptr;
     scroll_ptr->swipe_strip_ptr = NULL;
+    scroll_ptr->swiped = 0;
     struct wlr_output *o = NULL != strip_ptr ? _strip_output(strip_ptr) : NULL;
     if (NULL == o || 0 == strip_ptr->s.ncol) return;
 
@@ -1017,6 +1089,27 @@ static wlmaker_scroll_result_t _scroll_view(
     return WLMAKER_SCROLL_OK;
 }
 
+/**
+ * Has the active column change places with the nearest one on the next output.
+ *
+ * @return false if there is no such output, or out of memory.
+ */
+static bool _move_beside(strip_t *strip_ptr, int dir)
+{
+    strip_t *to_ptr = WZ_LEFT == dir || WZ_RIGHT == dir ?
+        _strip_beside(strip_ptr, dir) : NULL;
+    if (NULL == to_ptr) return false;
+    bool right = WZ_RIGHT == dir;
+    if (0 < to_ptr->s.ncol &&
+        !_send_column(
+            to_ptr, right ? 0 : to_ptr->s.ncol - 1,
+            strip_ptr, right ? strip_ptr->s.ncol : 0, false)) return false;
+    to_ptr->keep_view = false;
+    return _send_column(
+        strip_ptr, strip_ptr->s.active,
+        to_ptr, right ? 0 : to_ptr->s.ncol, true);
+}
+
 /* ------------------------------------------------------------------------- */
 wlmaker_scroll_result_t wlmaker_scroll_command(
     wlmaker_scroll_t *scroll_ptr,
@@ -1034,7 +1127,16 @@ wlmaker_scroll_result_t wlmaker_scroll_command(
     bool last = NULL != arg_ptr && 0 == strcmp(arg_ptr, "last");
     long before = wz_scroll_active_id(s);
     bool changed = false;
+    bool joined = _joined(scroll_ptr, strip_ptr->workspace_ptr);
 
+    if (joined && (0 == strcmp(op_ptr, "view") ||
+                   0 == strcmp(op_ptr, "center"))) {
+        // The view follows from the focus: The outputs hold whole columns.
+        if (WZ_LEFT != dir && WZ_RIGHT != dir) {
+            return WLMAKER_SCROLL_UNCHANGED;
+        }
+        op_ptr = "focus";
+    }
     if (0 == strcmp(op_ptr, "view")) {
         wlmaker_scroll_result_t rv = _scroll_view(strip_ptr, &ctx, arg_ptr);
         if (WLMAKER_SCROLL_OK == rv) wlmaker_scroll_mark(scroll_ptr);
@@ -1052,30 +1154,54 @@ wlmaker_scroll_result_t wlmaker_scroll_command(
         if (WLMAKER_SCROLL_OK != rv) return rv;
         changed = true;
     } else if (0 == strcmp(op_ptr, "focus")) {
+        if (0 <= dir) {
+            if (!_focus(strip_ptr, dir)) return WLMAKER_SCROLL_UNCHANGED;
+            wlmaker_scroll_mark(scroll_ptr);
+            return WLMAKER_SCROLL_OK;
+        }
+        if (joined) {
+            strip_ptr = _strip_far(strip_ptr, last ? WZ_RIGHT : WZ_LEFT);
+            s = &strip_ptr->s;
+        }
         if (first) {
-            changed = wz_scroll_focus_first(s);
+            wz_scroll_focus_first(s);
         } else if (last) {
-            changed = wz_scroll_focus_last(s);
-        } else if (0 <= dir) {
-            changed = wz_scroll_focus(s, dir);
+            wz_scroll_focus_last(s);
         } else if (NULL != arg_ptr && 0 < atoi(arg_ptr)) {
             int col = atoi(arg_ptr) - 1;
+            while (joined && col >= s->ncol) {
+                col -= s->ncol;
+                strip_ptr = _strip_beside(strip_ptr, WZ_RIGHT);
+                if (NULL == strip_ptr) return WLMAKER_SCROLL_INVALID;
+                s = &strip_ptr->s;
+            }
             if (col >= s->ncol) return WLMAKER_SCROLL_INVALID;
-            changed = wz_scroll_activate(
-                s, s->col[col].id[s->col[col].active]) && col >= 0;
+            wz_scroll_activate(s, s->col[col].id[s->col[col].active]);
         } else {
             return WLMAKER_SCROLL_INVALID;
         }
+        changed = before != wz_scroll_active_id(s);
     } else if (0 == strcmp(op_ptr, "move")) {
         if (0 > dir) return WLMAKER_SCROLL_INVALID;
-        changed = wz_scroll_move(s, dir, width);
+        changed = wz_scroll_move(s, dir, width) ||
+            (joined && _move_beside(strip_ptr, dir));
     } else if (0 == strcmp(op_ptr, "move-column")) {
         int to = first ? 0 : last ? s->ncol - 1 :
             WZ_LEFT == dir ? s->active - 1 :
             WZ_RIGHT == dir ? s->active + 1 :
             NULL != arg_ptr ? atoi(arg_ptr) - 1 : -1;
         if (0 > to && 0 > dir) return WLMAKER_SCROLL_INVALID;
-        changed = wz_scroll_move_column(s, to);
+        strip_t *far_ptr = joined && (first || last) ?
+            _strip_far(strip_ptr, first ? WZ_LEFT : WZ_RIGHT) : strip_ptr;
+        if (far_ptr != strip_ptr) {
+            changed = _send_column(
+                strip_ptr, s->active, far_ptr,
+                first ? 0 : far_ptr->s.ncol, true);
+            far_ptr->keep_view = false;
+        } else {
+            changed = wz_scroll_move_column(s, to) ||
+                (joined && 0 <= dir && _move_beside(strip_ptr, dir));
+        }
     } else if (0 == strcmp(op_ptr, "consume")) {
         if (WZ_LEFT != dir && WZ_RIGHT != dir) return WLMAKER_SCROLL_INVALID;
         changed = wz_scroll_consume(s, dir);
@@ -1097,7 +1223,10 @@ wlmaker_scroll_result_t wlmaker_scroll_command(
     }
     if (!changed) return WLMAKER_SCROLL_UNCHANGED;
     strip_ptr->keep_view = false;
-    if (before != wz_scroll_active_id(s)) _strip_activate(strip_ptr);
+    // A column that went to another strip kept the focus.
+    if (before != wz_scroll_active_id(s) && 0 != strncmp(op_ptr, "move", 4)) {
+        _strip_activate(strip_ptr);
+    }
     wlmaker_scroll_mark(scroll_ptr);
     return WLMAKER_SCROLL_OK;
 }
@@ -1239,6 +1368,8 @@ void _window_leave(scroll_window_t *w, bool restore)
  * Out of view, the window is hidden and stays where it was: The client is not
  * told about positions that nobody sees.
  *
+ * A window coming from another output is shown on all of its way.
+ *
  * @param w
  * @param area_ptr            Usable area of the strip's output.
  * @param x                   Layout coordinates.
@@ -1271,8 +1402,10 @@ void _window_show(
     }
     if (0 != wlmtk_window_get_resize_edges(window_ptr)) return;
 
+    if (settled) w->crossing = false;
     struct wlr_box shown = { x, y, w->rect.w, w->rect.h };
-    if (w->covered || !wlr_box_intersection(&shown, &shown, area_ptr)) {
+    if (w->covered || (!w->crossing &&
+                       !wlr_box_intersection(&shown, &shown, area_ptr))) {
         wlmtk_element_set_clip(element_ptr, &nothing);
         return;
     }
@@ -1286,7 +1419,7 @@ void _window_show(
         .x = area_ptr->x - x, .y = area_ptr->y - y,
         .width = area_ptr->width, .height = area_ptr->height
     };
-    wlmtk_element_set_clip(element_ptr, &clip);
+    wlmtk_element_set_clip(element_ptr, w->crossing ? NULL : &clip);
     if (!settled) {
         wlmtk_element_set_position(element_ptr, x, y);
         w->moved = true;
@@ -1354,6 +1487,9 @@ void _strip_destroy(strip_t *strip_ptr)
     if (scroll_ptr->swipe_strip_ptr == strip_ptr) {
         scroll_ptr->swipe_strip_ptr = NULL;
     }
+    if (scroll_ptr->focused_strip_ptr == strip_ptr) {
+        scroll_ptr->focused_strip_ptr = NULL;
+    }
     for (bs_dllist_node_t *n = scroll_ptr->windows.head_ptr;
          NULL != n;
          n = n->next_ptr) {
@@ -1411,6 +1547,81 @@ wz_view_ctx _strip_ctx(
         .area = { area.x, area.y, area.width, area.height },
         .min_size = _min_size
     };
+}
+
+/** Orders outputs: Below 0 if `a` comes before `b`. */
+static int _compare_outputs(
+    const struct wlr_output_layout_output *a_ptr,
+    const struct wlr_output_layout_output *b_ptr)
+{
+    return a_ptr->x != b_ptr->x ? a_ptr->x - b_ptr->x : a_ptr->y - b_ptr->y;
+}
+
+/* ------------------------------------------------------------------------- */
+/**
+ * Returns the output next to the given one, from left to right (and from top
+ * to bottom, if one is above the other).
+ *
+ * @param scroll_ptr
+ * @param wlr_output_ptr      NULL: Returns the first one in the direction.
+ * @param dir                 WZ_LEFT or WZ_RIGHT.
+ *
+ * @return NULL if there is none.
+ */
+static struct wlr_output *_output_beside(
+    const wlmaker_scroll_t *scroll_ptr,
+    struct wlr_output *wlr_output_ptr,
+    int dir)
+{
+    struct wlr_output_layout *layout_ptr =
+        scroll_ptr->server_ptr->wlr_output_layout_ptr;
+    struct wlr_output_layout_output *from_ptr = NULL == wlr_output_ptr ?
+        NULL : wlr_output_layout_get(layout_ptr, wlr_output_ptr);
+    struct wlr_output_layout_output *best_ptr = NULL, *lo_ptr;
+    int sign = WZ_LEFT == dir ? -1 : 1;
+    wl_list_for_each(lo_ptr, &layout_ptr->outputs, link) {
+        if (NULL != from_ptr &&
+            0 >= sign * _compare_outputs(lo_ptr, from_ptr)) continue;
+        if (NULL == best_ptr ||
+            0 > sign * _compare_outputs(lo_ptr, best_ptr)) best_ptr = lo_ptr;
+    }
+    return NULL != best_ptr ? best_ptr->output : NULL;
+}
+
+/* ------------------------------------------------------------------------- */
+/**
+ * Whether the strips of the workspace are one: The columns go on from one
+ * output to the next.
+ */
+bool _joined(
+    const wlmaker_scroll_t *scroll_ptr,
+    wlmtk_workspace_t *workspace_ptr)
+{
+    return scroll_ptr->cfg_ptr->live.joined &&
+        NULL == wlmtk_workspace_get_wlr_output(workspace_ptr) &&
+        1 < wl_list_length(
+            &scroll_ptr->server_ptr->wlr_output_layout_ptr->outputs);
+}
+
+/* ------------------------------------------------------------------------- */
+/** Returns the strip of the workspace on the next output, NULL if none. */
+strip_t *_strip_beside(strip_t *strip_ptr, int dir)
+{
+    struct wlr_output *o = _strip_output(strip_ptr);
+    if (NULL != o) o = _output_beside(strip_ptr->scroll_ptr, o, dir);
+    return NULL == o ? NULL : _strip(
+        strip_ptr->scroll_ptr, strip_ptr->workspace_ptr, o, true);
+}
+
+/* ------------------------------------------------------------------------- */
+/** Returns the last strip with any column in the direction, maybe itself. */
+strip_t *_strip_far(strip_t *strip_ptr, int dir)
+{
+    strip_t *far_ptr = strip_ptr;
+    while (NULL != (strip_ptr = _strip_beside(strip_ptr, dir))) {
+        if (0 < strip_ptr->s.ncol) far_ptr = strip_ptr;
+    }
+    return far_ptr;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1506,13 +1717,21 @@ static void _strip_fit(strip_t *strip_ptr, const wz_view_ctx *ctx_ptr)
         strip_ptr->keep_view = false;
     }
 
-    // What changed on its left does not move the active column.
     long active_id = wz_scroll_active_id(s);
-    if (strip_ptr->anchor_id == active_id) {
+    bool joined = _joined(strip_ptr->scroll_ptr, strip_ptr->workspace_ptr);
+    if (joined && strip_ptr != strip_ptr->scroll_ptr->drag_strip_ptr) {
+        // See _flow: Only the outermost have columns out of view.
+        bool leftmost = NULL == _output_beside(
+            strip_ptr->scroll_ptr, _strip_output(strip_ptr), WZ_LEFT);
+        strip_ptr->view = wz_view_clamp(s, ctx_ptr, leftmost ? 1e9 : -1e9);
+    } else if (joined) {
+        // Scrolled by a drag to the edge, it stays until the drop.
+    } else if (strip_ptr->anchor_id == active_id) {
+        // What changed on its left does not move the active column.
         strip_ptr->view += wz_view_col_x(s, ctx_ptr, s->active) -
             strip_ptr->anchor_x;
     }
-    if (!strip_ptr->keep_view &&
+    if (!joined && !strip_ptr->keep_view &&
         strip_ptr != strip_ptr->scroll_ptr->swipe_strip_ptr) {
         strip_ptr->view = wz_view_fit(
             s, ctx_ptr, strip_ptr->view,
@@ -1835,12 +2054,203 @@ bool _send_column(
         col_ptr->restore = _scaled_width(
             from_ptr, p_ptr, c.restore, to_ptr->area_width);
     }
+    // Between joined strips, it goes there from where it is.
+    bool crossing = to_ptr->workspace_ptr == from_ptr->workspace_ptr &&
+        _joined(to_ptr->scroll_ptr, to_ptr->workspace_ptr);
     for (int r = 0; r < c.n; ++r) {
         scroll_window_t *w = (scroll_window_t*)(intptr_t)c.id[r];
         w->strip_ptr = to_ptr;
-        w->placed = false;
+        w->placed = crossing && w->placed;
+        w->crossing = w->placed;
     }
     return true;
+}
+
+/** A strip of the joined ones, for @ref _flow. */
+typedef struct {
+    /** The strip. */
+    strip_t                   *strip_ptr;
+    /** Its geometry. */
+    wz_view_ctx               ctx;
+} joined_t;
+
+/** Whether the columns from `first` to `last` fit on the output. */
+static bool _fit_together(const joined_t *j_ptr, int first, int last)
+{
+    const wz_scroll *s = &j_ptr->strip_ptr->s;
+    return wz_view_col_x(s, &j_ptr->ctx, last) +
+        wz_view_col_w(s, &j_ptr->ctx, last) -
+        wz_view_col_x(s, &j_ptr->ctx, first) <=
+        j_ptr->ctx.area.w - 2 * j_ptr->ctx.p->gap_out;
+}
+
+/** Whether all columns fit on the output. */
+static bool _fits(const joined_t *j_ptr)
+{
+    int n = j_ptr->strip_ptr->s.ncol;
+    return 1 >= n || _fit_together(j_ptr, 0, n - 1);
+}
+
+/** Whether `to_ptr` has room for the column of `from_ptr` nearest to it. */
+static bool _has_room(const joined_t *to_ptr, const joined_t *from_ptr, int dir)
+{
+    const wz_scroll *s = &from_ptr->strip_ptr->s;
+    if (0 == s->ncol) return false;
+    if (0 == to_ptr->strip_ptr->s.ncol) return true;
+    wz_scroll_col col = s->col[WZ_RIGHT == dir ? s->ncol - 1 : 0];
+    col.width = _scaled_width(
+        from_ptr->strip_ptr, to_ptr->ctx.p, col.width, to_ptr->ctx.area.w);
+    const wz_scroll one = { .col = &col, .ncol = 1 };
+    return wz_view_total(&to_ptr->strip_ptr->s, &to_ptr->ctx) +
+        to_ptr->ctx.p->gap_in + wz_view_col_w(&one, &to_ptr->ctx, 0) <=
+        to_ptr->ctx.area.w - 2 * to_ptr->ctx.p->gap_out;
+}
+
+/**
+ * Passes the column at the end of a strip on to the next one.
+ *
+ * @param joined_ptr          The strips, from left to right.
+ * @param i                   The strip it leaves.
+ * @param dir                 WZ_LEFT or WZ_RIGHT.
+ * @param focused_ptr         The strip with the focus. Updated if that goes
+ *                            along.
+ *
+ * @return false if out of memory.
+ */
+static bool _pass(joined_t *joined_ptr, int i, int dir, int *focused_ptr)
+{
+    bool right = WZ_RIGHT == dir;
+    int to = right ? i + 1 : i - 1;
+    strip_t *from_ptr = joined_ptr[i].strip_ptr;
+    strip_t *to_ptr = joined_ptr[to].strip_ptr;
+    int col = right ? from_ptr->s.ncol - 1 : 0;
+    bool focused = *focused_ptr == i && from_ptr->s.active == col;
+    if (!_send_column(
+            from_ptr, col, to_ptr, right ? 0 : to_ptr->s.ncol, focused)) {
+        return false;
+    }
+    if (focused) {
+        *focused_ptr = to;
+        to_ptr->keep_view = false;
+    }
+    return true;
+}
+
+/**
+ * Has columns move on from the strip at one end, as long as some of it are
+ * out of view and another output has room.
+ *
+ * @param joined_ptr          The strips, from left to right.
+ * @param n                   Number of these.
+ * @param dir                 Where to: WZ_RIGHT from the first one, WZ_LEFT
+ *                            from the last one.
+ * @param focused_ptr         See @ref _pass.
+ */
+static void _fill(joined_t *joined_ptr, int n, int dir, int *focused_ptr)
+{
+    int step = WZ_RIGHT == dir ? 1 : -1;
+    int end = WZ_RIGHT == dir ? 0 : n - 1;
+    while (!_fits(&joined_ptr[end])) {
+        int to = end + step;
+        while (0 <= to && to < n && !_has_room(
+                   &joined_ptr[to], &joined_ptr[to - step], dir)) to += step;
+        if (0 > to || to >= n) return;
+        for (; to != end; to -= step) {
+            if (!_has_room(&joined_ptr[to], &joined_ptr[to - step], dir)) {
+                break;
+            }
+            if (!_pass(joined_ptr, to - step, dir, focused_ptr)) return;
+        }
+    }
+}
+
+/**
+ * Has the columns that do not fit beside the active one go on to the next
+ * outputs.
+ *
+ * @param joined_ptr          The strips, from left to right.
+ * @param n                   Number of these.
+ * @param focused_ptr         See @ref _pass.
+ */
+static void _spill(joined_t *joined_ptr, int n, int *focused_ptr)
+{
+    for (;;) {
+        int i = *focused_ptr;
+        const strip_t *strip_ptr = joined_ptr[i].strip_ptr;
+        int active = strip_ptr->s.active, last = strip_ptr->s.ncol - 1;
+        bool outermost = 0 == i || n - 1 == i;
+        // Beyond the first and the last output, columns are out of view.
+        int from = 0 == i ? active : 0;
+        int to = 0 != i && n - 1 == i ? active : last;
+        if (from >= to || (outermost && strip_ptr->keep_view) ||
+            _fit_together(&joined_ptr[i], from, to)) break;
+        int dir = 0 == i ? WZ_RIGHT : WZ_LEFT;
+        if (!outermost &&
+            (active < last || _has_room(
+                &joined_ptr[i + 1], &joined_ptr[i], WZ_RIGHT))) {
+            dir = WZ_RIGHT;
+        }
+        if (!_pass(joined_ptr, i, dir, focused_ptr)) return;
+    }
+    for (int i = *focused_ptr - 1; 0 < i; --i) {
+        while (!_fits(&joined_ptr[i])) {
+            if (!_pass(joined_ptr, i, WZ_LEFT, focused_ptr)) return;
+        }
+    }
+    for (int i = *focused_ptr + 1; i < n - 1; ++i) {
+        while (!_fits(&joined_ptr[i])) {
+            if (!_pass(joined_ptr, i, WZ_RIGHT, focused_ptr)) return;
+        }
+    }
+}
+
+/**
+ * For joined strips: Distributes the columns over the outputs, in their order
+ * from left to right. Every column is on one output, and all of it is in view
+ * there. Only if the outputs are full, columns are out of view: On the left
+ * of the first one, or on the right of the last one.
+ */
+static void _flow(bs_dllist_node_t *dlnode_ptr, void *ud_ptr)
+{
+    wlmtk_workspace_t *workspace_ptr = wlmtk_workspace_from_dlnode(dlnode_ptr);
+    wlmaker_scroll_t *scroll_ptr = ud_ptr;
+    if (!_joined(scroll_ptr, workspace_ptr)) return;
+
+    joined_t joined[OUTPUTS_MAX];
+    int n = 0, focused = -1;
+    const scroll_window_t *w = _window(
+        scroll_ptr, wlmtk_workspace_get_activated_window(workspace_ptr),
+        false);
+    const strip_t *focused_strip_ptr = NULL != w && NULL != w->strip_ptr ?
+        w->strip_ptr : scroll_ptr->focused_strip_ptr;
+    for (struct wlr_output *o = _output_beside(scroll_ptr, NULL, WZ_RIGHT);
+         NULL != o && n < OUTPUTS_MAX;
+         o = _output_beside(scroll_ptr, o, WZ_RIGHT)) {
+        strip_t *strip_ptr = _strip(scroll_ptr, workspace_ptr, o, true);
+        if (NULL == strip_ptr) return;
+        joined[n].strip_ptr = strip_ptr;
+        joined[n].ctx = _strip_ctx(strip_ptr, o);
+        _strip_set_area(strip_ptr, joined[n].ctx.p, joined[n].ctx.area.w);
+        if (0 < strip_ptr->s.ncol &&
+            (0 > focused || strip_ptr == focused_strip_ptr)) focused = n;
+        ++n;
+    }
+    if (2 > n || 0 > focused) return;
+    if (NULL != w && w->strip_ptr == joined[focused].strip_ptr) {
+        wz_scroll_activate(&w->strip_ptr->s, (long)(intptr_t)w);
+    }
+
+    _spill(joined, n, &focused);
+    _fill(joined, n, WZ_RIGHT, &focused);
+    _fill(joined, n, WZ_LEFT, &focused);
+
+    // The focus comes back to columns in view.
+    wz_scroll *s = &joined[0].strip_ptr->s;
+    while (0 != focused && s->active + 1 < s->ncol &&
+           !_fit_together(&joined[0], s->active, s->ncol - 1)) ++s->active;
+    s = &joined[n - 1].strip_ptr->s;
+    while (n - 1 != focused && 0 < s->active &&
+           !_fit_together(&joined[n - 1], 0, s->active)) --s->active;
 }
 
 /**
@@ -1967,6 +2377,25 @@ bool wlmaker_scroll_send(
 }
 
 /**
+ * Returns the one of the joined strips that a window opens in: Back beside its
+ * mate, or beside the window that had the focus.
+ *
+ * @param w
+ * @param strip_ptr           The strip of the output it is on. Without any
+ *                            column, it opens there.
+ */
+static strip_t *_strip_for_joining(const scroll_window_t *w, strip_t *strip_ptr)
+{
+    strip_t *beside_ptr = 0 < w->slot_width ?
+        (NULL != w->slot_mate_ptr ? w->slot_mate_ptr->strip_ptr : NULL) :
+        w->scroll_ptr->focused_strip_ptr;
+    return 0 < strip_ptr->s.ncol && NULL != beside_ptr &&
+        0 < beside_ptr->s.ncol &&
+        beside_ptr->workspace_ptr == strip_ptr->workspace_ptr ?
+        beside_ptr : strip_ptr;
+}
+
+/**
  * Looks through the windows of a workspace: Who does not belong into a strip
  * leaves it, who does gets @ref scroll_window_t::joining_strip_ptr set.
  */
@@ -2013,6 +2442,9 @@ static void _examine_workspace(bs_dllist_node_t *dlnode_ptr, void *ud_ptr)
         if (NULL != w->strip_ptr) {
             _window_take_out(w, false);
             w->slot_mate_ptr = NULL;
+        } else if (!scroll_ptr->entering &&
+                   _joined(scroll_ptr, workspace_ptr)) {
+            strip_ptr = _strip_for_joining(w, strip_ptr);
         }
         w->joining_strip_ptr = strip_ptr;
     }
@@ -2163,8 +2595,11 @@ void _relayout(void *ud_ptr)
     wlmtk_desktop_for_each_workspace(
         desktop_ptr, _examine_workspace, scroll_ptr);
     _join(scroll_ptr);
+    wlmtk_desktop_for_each_workspace(desktop_ptr, _flow, scroll_ptr);
     _drop_empty_strips(scroll_ptr);
 
+    const wlmtk_workspace_t *current_ptr = wlmtk_desktop_get_current_workspace(
+        desktop_ptr);
     for (bs_dllist_node_t *n = scroll_ptr->strips.head_ptr;
          NULL != n;
          n = n->next_ptr) {
@@ -2176,6 +2611,9 @@ void _relayout(void *ud_ptr)
             false);
         if (NULL != w && strip_ptr == w->strip_ptr) {
             wz_scroll_activate(&strip_ptr->s, (long)(intptr_t)w);
+            if (current_ptr == strip_ptr->workspace_ptr) {
+                scroll_ptr->focused_strip_ptr = strip_ptr;
+            }
         }
         _strip_arrange(strip_ptr, true);
     }

@@ -508,8 +508,6 @@ static uint32_t _highlight(const wlmaker_overview_t *overview_ptr)
 /* ------------------------------------------------------------------------- */
 /** Argument of @ref _collect. */
 typedef struct {
-    /** The overview. */
-    wlmaker_overview_t        *overview_ptr;
     /** Output whose workspaces are collected. */
     struct wlr_output         *wlr_output_ptr;
     /** The workspaces, in order. */
@@ -524,10 +522,8 @@ static void _collect(bs_dllist_node_t *dlnode_ptr, void *ud_ptr)
     collect_t *c = ud_ptr;
     wlmtk_workspace_t *workspace_ptr = wlmtk_workspace_from_dlnode(dlnode_ptr);
     struct wlr_output *o = wlmtk_workspace_get_wlr_output(workspace_ptr);
-    bool dynamic = wlmaker_dynamic_workspaces_active(
-        c->overview_ptr->dynamic_ptr);
     if (c->size >= WORKSPACES_MAX ||
-        (o != c->wlr_output_ptr && (dynamic || NULL != o))) return;
+        (NULL != o && o != c->wlr_output_ptr)) return;
     c->workspaces[c->size++] = workspace_ptr;
 }
 
@@ -536,8 +532,7 @@ static collect_t _workspaces(
     wlmaker_overview_t *overview_ptr,
     struct wlr_output *wlr_output_ptr)
 {
-    collect_t c = {
-        .overview_ptr = overview_ptr, .wlr_output_ptr = wlr_output_ptr };
+    collect_t c = { .wlr_output_ptr = wlr_output_ptr };
     wlmtk_desktop_for_each_workspace(
         overview_ptr->server_ptr->desktop_ptr, _collect, &c);
     return c;
