@@ -97,6 +97,16 @@ void wlmtk_surface_set_clip_to_geometry(wlmtk_surface_t *surface_ptr,
                                         bool clip);
 
 /**
+ * Shows only a rectangle of the surface, eg. an X11 dock-app's shape. Kept
+ * across commits and combined with the other clips.
+ *
+ * @param surface_ptr
+ * @param box_ptr             In surface coordinates. NULL: The whole surface.
+ */
+void wlmtk_surface_set_shape(wlmtk_surface_t *surface_ptr,
+                             const struct wlr_box *box_ptr);
+
+/**
  * Returns committed size of the surface.
  *
  * @param surface_ptr

@@ -1910,8 +1910,9 @@ void _wlmaker_toplevel_icon_xwl_apply_shape(
         _wlmaker_toplevel_icon_handle_shaped_node_destroy);
 
     size_t n = toplevel_icon_ptr->xwl_shape_rects;
-    wlr_scene_subsurface_tree_set_clip(
-        node_ptr, 0 < n ? &toplevel_icon_ptr->xwl_shape_ptr[0] : NULL);
+    wlmtk_surface_set_shape(
+        toplevel_icon_ptr->content_surface_ptr,
+        0 < n ? &toplevel_icon_ptr->xwl_shape_ptr[0] : NULL);
     if (1 >= n) return;
 
     toplevel_icon_ptr->xwl_shape_trees_ptr = logged_calloc(

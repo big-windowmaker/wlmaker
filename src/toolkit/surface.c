@@ -69,6 +69,10 @@ struct _wlmtk_surface_t {
     int                       committed_height;
     /** Whether an XDG surface is shown cropped to its window geometry. */
     bool                      clip_to_geometry;
+    /** Whether the surface is shown cropped to @ref shape_box. */
+    bool                      shaped;
+    /** The part of the surface shown, in surface coordinates (an X shape). */
+    struct wlr_box            shape_box;
 
     /** Listener for the `events.commit` signal of `wlr_surface`. */
     struct wl_listener        surface_commit_listener;
@@ -153,6 +157,10 @@ static void _wlmtk_surface_handle_element_pointer_motion(
     struct wl_listener *listener_ptr,
     void *data_ptr);
 
+static bool _wlmtk_surface_clip_box(
+    wlmtk_surface_t *surface_ptr,
+    struct wlr_box *box_ptr,
+    bool *away_ptr);
 static void _wlmtk_surface_element_apply_clip(wlmtk_element_t *element_ptr);
 static void _wlmtk_surface_commit_size(
     wlmtk_surface_t *surface_ptr,
@@ -756,9 +764,53 @@ void _wlmtk_surface_handle_surface_commit(
 
 /* ------------------------------------------------------------------------- */
 /**
+ * Computes the part of the surface to show: The XDG window geometry (if
+ * requested), the shape, and the element's clip, all intersected.
+ *
+ * @param surface_ptr
+ * @param box_ptr             The part, in surface coordinates.
+ * @param away_ptr            Set when the clips leave nothing of the surface.
+ *
+ * @return Whether the surface is cropped to `box_ptr`.
+ */
+bool _wlmtk_surface_clip_box(
+    wlmtk_surface_t *surface_ptr,
+    struct wlr_box *box_ptr,
+    bool *away_ptr)
+{
+    wlmtk_element_t *element_ptr = &surface_ptr->super_element;
+    // The element's origin is the top left of the window geometry; the scene
+    // clips relative to the surface.
+    struct wlr_box geometry = {};
+    if (NULL != surface_ptr->wlr_xdg_surface_ptr) {
+        geometry = surface_ptr->wlr_xdg_surface_ptr->geometry;
+    }
+    bool crop = surface_ptr->clip_to_geometry && !wlr_box_empty(&geometry);
+    *away_ptr = false;
+    *box_ptr = geometry;
+    if (surface_ptr->shaped) {
+        *away_ptr = crop &&
+            !wlr_box_intersection(box_ptr, box_ptr, &surface_ptr->shape_box);
+        if (!crop) *box_ptr = surface_ptr->shape_box;
+        crop = true;
+    }
+    if (element_ptr->clipped && !wlr_box_empty(&element_ptr->clip)) {
+        struct wlr_box clip = element_ptr->clip;
+        clip.x += geometry.x;
+        clip.y += geometry.y;
+        // To the scene, an empty clip is none.
+        *away_ptr = *away_ptr ||
+            (crop && !wlr_box_intersection(box_ptr, box_ptr, &clip));
+        if (!crop) *box_ptr = clip;
+        crop = true;
+    }
+    return crop;
+}
+
+/* ------------------------------------------------------------------------- */
+/**
  * Implements @ref wlmtk_element_vmt_t::apply_clip. Crops the surface and its
- * sub-surfaces to the element's clip and, if requested, to the XDG surface's
- * window geometry.
+ * sub-surfaces as @ref _wlmtk_surface_clip_box computes.
  *
  * @param element_ptr
  */
@@ -768,26 +820,21 @@ void _wlmtk_surface_element_apply_clip(wlmtk_element_t *element_ptr)
         element_ptr, wlmtk_surface_t, super_element);
     if (NULL == surface_ptr->wlr_scene_tree_ptr) return;
 
-    // The element's origin is the top left of the window geometry; the scene
-    // clips relative to the surface.
-    struct wlr_box geometry = {};
-    if (NULL != surface_ptr->wlr_xdg_surface_ptr) {
-        geometry = surface_ptr->wlr_xdg_surface_ptr->geometry;
-    }
-    bool crop = surface_ptr->clip_to_geometry && !wlr_box_empty(&geometry);
-    bool away = false;
-    struct wlr_box box = geometry;
-    if (element_ptr->clipped && !wlr_box_empty(&element_ptr->clip)) {
-        box = element_ptr->clip;
-        box.x += geometry.x;
-        box.y += geometry.y;
-        // To the scene, an empty clip is none.
-        away = crop && !wlr_box_intersection(&box, &box, &geometry);
-        crop = true;
-    }
+    struct wlr_box box;
+    bool away;
+    bool crop = _wlmtk_surface_clip_box(surface_ptr, &box, &away);
     wlmtk_element_set_clipped_away(element_ptr, away);
     wlr_scene_subsurface_tree_set_clip(
         &surface_ptr->wlr_scene_tree_ptr->node, crop ? &box : NULL);
+}
+
+/* ------------------------------------------------------------------------- */
+void wlmtk_surface_set_shape(wlmtk_surface_t *surface_ptr,
+                             const struct wlr_box *box_ptr)
+{
+    surface_ptr->shaped = NULL != box_ptr;
+    if (NULL != box_ptr) surface_ptr->shape_box = *box_ptr;
+    _wlmtk_surface_element_apply_clip(&surface_ptr->super_element);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -978,11 +1025,13 @@ void _wlmtk_surface_commit_size(
 
 static void test_create_destroy(bs_test_t *test_ptr);
 static void test_dimensions(bs_test_t *test_ptr);
+static void test_shape(bs_test_t *test_ptr);
 
 /** Test cases */
 static const bs_test_case_t _wlmtk_surface_test_cases[] = {
     { 1, "create_destroy", test_create_destroy },
     { 1, "dimensions", test_dimensions },
+    { 1, "shape", test_shape },
     BS_TEST_CASE_SENTINEL()
 };
 
@@ -1029,6 +1078,41 @@ void test_dimensions(bs_test_t *test_ptr)
     WLMTK_TEST_VERIFY_WLRBOX_EQ(
         test_ptr, 0, 0, 640, 480,
         wlmtk_element_get_dimensions_box(wlmtk_surface_element(s)));
+
+    wlmtk_surface_destroy(s);
+}
+
+/* ------------------------------------------------------------------------- */
+/** A shape crops a surface without XDG geometry, and meets the element clip. */
+void test_shape(bs_test_t *test_ptr)
+{
+    wlmtk_surface_t *s = wlmtk_surface_create(NULL, NULL);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, s);
+    struct wlr_box box;
+    bool away;
+
+    BS_TEST_VERIFY_FALSE(test_ptr, _wlmtk_surface_clip_box(s, &box, &away));
+
+    struct wlr_box shape = { .x = 4, .y = 4, .width = 56, .height = 56 };
+    wlmtk_surface_set_shape(s, &shape);
+    BS_TEST_VERIFY_TRUE(test_ptr, _wlmtk_surface_clip_box(s, &box, &away));
+    WLMTK_TEST_VERIFY_WLRBOX_EQ(test_ptr, 4, 4, 56, 56, box);
+    BS_TEST_VERIFY_FALSE(test_ptr, away);
+
+    struct wlr_box clip = { .x = 0, .y = 0, .width = 30, .height = 64 };
+    wlmtk_element_set_clip(wlmtk_surface_element(s), &clip);
+    BS_TEST_VERIFY_TRUE(test_ptr, _wlmtk_surface_clip_box(s, &box, &away));
+    WLMTK_TEST_VERIFY_WLRBOX_EQ(test_ptr, 4, 4, 26, 56, box);
+    BS_TEST_VERIFY_FALSE(test_ptr, away);
+
+    clip = (struct wlr_box){ .x = 61, .y = 0, .width = 3, .height = 64 };
+    wlmtk_element_set_clip(wlmtk_surface_element(s), &clip);
+    _wlmtk_surface_clip_box(s, &box, &away);
+    BS_TEST_VERIFY_TRUE(test_ptr, away);
+
+    wlmtk_surface_set_shape(s, NULL);
+    wlmtk_element_set_clip(wlmtk_surface_element(s), NULL);
+    BS_TEST_VERIFY_FALSE(test_ptr, _wlmtk_surface_clip_box(s, &box, &away));
 
     wlmtk_surface_destroy(s);
 }
