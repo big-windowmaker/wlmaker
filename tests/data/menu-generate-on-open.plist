@@ -1,0 +1,1 @@
+("Recent", GeneratePlistMenuOnOpen, "f=${TMPDIR:-/tmp}/wlmaker-menu-on-open-$PPID; echo >>$f; n=$(wc -l <$f); printf '(\"Recent\"'; i=0; while [ $i -lt $n ]; do printf ', (\"Item %s\", ShellExecute, \"true\")' $i; i=$((i + 1)); done; printf ')'")

@@ -144,6 +144,12 @@ typedef struct {
     bs_dynbuf_t               *stdout_dynbuf_ptr;
     /** Listener for @ref wlmtk_menu_events_t::destroy. */
     struct wl_listener        menu_destroy_listener;
+    /** The command, kept to run it again each time the menu opens. */
+    char                      *command_ptr;
+    /** Items before the generated ones (the title): kept when it runs again. */
+    size_t                    fixed_items;
+    /** Listener for @ref wlmtk_menu_events_t::open_changed, when it runs again. */
+    struct wl_listener        menu_open_changed_listener;
 } wlmaker_root_menu_generator_t;
 
 static void _wlmaker_root_menu_handle_window_request_close(
@@ -198,9 +204,16 @@ static bool _wlmaker_root_menu_populate_menu_items_from_file(
 static bool _wlmaker_root_menu_populate_menu_items_from_generator(
     wlmtk_menu_t *menu_ptr,
     const char *command_ptr,
+    bool on_open,
     wlmtk_menu_style_ref_t *menu_style_ref_ptr,
     wlmaker_server_t *server_ptr);
 
+static bool _wlmaker_root_menu_generator_start(
+    wlmaker_root_menu_generator_t *generator_ptr,
+    const char *command_ptr);
+static void _wlmaker_root_menu_generator_handle_menu_open_changed(
+    struct wl_listener *listener_ptr,
+    void *data_ptr);
 static void _wlmaker_root_menu_generator_destroy(
     wlmaker_root_menu_generator_t *gen_menu_ptr);
 static void _wlmaker_root_menu_generator_handle_menu_destroy(
@@ -233,6 +246,13 @@ static const double _wlmaker_root_menu_titlebar_reach = 32;
  * following argument.
  */
 static const char *_wlmaker_root_menu_statement_generate = "GeneratePlistMenu";
+/**
+ * As @ref _wlmaker_root_menu_statement_generate, and runs the command again
+ * each time the menu opens (Window Maker's "||" pipe menus): for contents
+ * that change during the session, such as recent files.
+ */
+static const char *_wlmaker_root_menu_statement_generate_on_open =
+    "GeneratePlistMenuOnOpen";
 
 /**
  * Unit test injector: struct wl_display that will be terminated when
@@ -1057,9 +1077,20 @@ bool _wlmaker_root_menu_init_menu_from_array(
             return _wlmaker_root_menu_populate_menu_items_from_generator(
                 menu_ptr,
                 bspl_array_string_value_at(array_ptr, 2),
+                false,
                 menu_style_ref_ptr,
                 server_ptr);
 
+        } else if (0 == strcmp(
+                       bspl_string_value_from_object(content_object_ptr),
+                       _wlmaker_root_menu_statement_generate_on_open)) {
+
+            return _wlmaker_root_menu_populate_menu_items_from_generator(
+                menu_ptr,
+                bspl_array_string_value_at(array_ptr, 2),
+                true,
+                menu_style_ref_ptr,
+                server_ptr);
         }
         bs_log(BS_ERROR, "Unknown menu definition \"%s\"",
                bspl_string_value_from_object(content_object_ptr));
@@ -1187,6 +1218,7 @@ bool _wlmaker_root_menu_populate_menu_items_from_file(
  *
  * @param menu_ptr
  * @param command_ptr
+ * @param on_open             Runs the command again each time the menu opens.
  * @param menu_style_ref_ptr
  * @param server_ptr
  *
@@ -1195,16 +1227,17 @@ bool _wlmaker_root_menu_populate_menu_items_from_file(
 bool _wlmaker_root_menu_populate_menu_items_from_generator(
     wlmtk_menu_t *menu_ptr,
     const char *command_ptr,
+    bool on_open,
     wlmtk_menu_style_ref_t *menu_style_ref_ptr,
     wlmaker_server_t *server_ptr)
 {
-    bs_subprocess_t *subprocess_ptr = NULL;
     wlmaker_root_menu_generator_t *generator_ptr = logged_calloc(
         1, sizeof(wlmaker_root_menu_generator_t));
     if (NULL == generator_ptr) return false;
     generator_ptr->server_ptr = server_ptr;
     generator_ptr->menu_ptr = menu_ptr;
     generator_ptr->style_ref_ptr = menu_style_ref_ptr;
+    generator_ptr->fixed_items = wlmtk_menu_items_size(menu_ptr);
 
     generator_ptr->stdout_dynbuf_ptr = bs_dynbuf_create(1024, INT32_MAX);
     if (NULL == generator_ptr->stdout_dynbuf_ptr) goto error;
@@ -1214,34 +1247,79 @@ bool _wlmaker_root_menu_populate_menu_items_from_generator(
         &generator_ptr->menu_destroy_listener,
         _wlmaker_root_menu_generator_handle_menu_destroy);
 
-    const char *args[] = { "/bin/sh", "-c", command_ptr, NULL };
-    subprocess_ptr =  bs_subprocess_create(args[0], args, NULL);
-    if (NULL == subprocess_ptr) goto error;
+    if (on_open) {
+        generator_ptr->command_ptr = logged_strdup(command_ptr);
+        if (NULL == generator_ptr->command_ptr) goto error;
+        wlmtk_util_connect_listener_signal(
+            &wlmtk_menu_events(menu_ptr)->open_changed,
+            &generator_ptr->menu_open_changed_listener,
+            _wlmaker_root_menu_generator_handle_menu_open_changed);
+    }
 
-    if (!bs_subprocess_start(subprocess_ptr)) goto error;
+    // Also when it runs again on open: the menu then shows the last
+    // contents until the new ones arrive.
+    if (!_wlmaker_root_menu_generator_start(generator_ptr, command_ptr)) {
+        goto error;
+    }
+    return true;
+
+error:
+    _wlmaker_root_menu_generator_destroy(generator_ptr);
+    return false;
+}
+
+/* ------------------------------------------------------------------------- */
+/** Starts the generator's subprocess. */
+bool _wlmaker_root_menu_generator_start(
+    wlmaker_root_menu_generator_t *generator_ptr,
+    const char *command_ptr)
+{
+    generator_ptr->stdout_dynbuf_ptr->length = 0;
+    const char *args[] = { "/bin/sh", "-c", command_ptr, NULL };
+    bs_subprocess_t *subprocess_ptr = bs_subprocess_create(
+        args[0], args, NULL);
+    if (NULL == subprocess_ptr) return false;
+
+    if (!bs_subprocess_start(subprocess_ptr)) {
+        bs_subprocess_destroy(subprocess_ptr);
+        return false;
+    }
     bs_log(BS_INFO,
            "Created subprocess %p [%"PRIdMAX"] for \"/bin/sh\" \"-c\" \"%s\"",
            subprocess_ptr,
            (intmax_t)bs_subprocess_pid(subprocess_ptr),
            command_ptr);
 
-    _wlmaker_root_menu_generators++;
     generator_ptr->subprocess_handle_ptr = wlm_util_subprocess_monitor_entrust(
-        server_ptr->monitor_ptr,
+        generator_ptr->server_ptr->monitor_ptr,
         subprocess_ptr,
         _wlmaker_root_menu_generator_handle_terminated,
         generator_ptr,
         generator_ptr->stdout_dynbuf_ptr);
-    if (NULL == generator_ptr->subprocess_handle_ptr) goto error;
-
-    return true;
-
-error:
-    if (NULL != subprocess_ptr) {
+    if (NULL == generator_ptr->subprocess_handle_ptr) {
         bs_subprocess_destroy(subprocess_ptr);
+        return false;
     }
-    _wlmaker_root_menu_generator_destroy(generator_ptr);
-    return false;
+    _wlmaker_root_menu_generators++;
+    return true;
+}
+
+/* ------------------------------------------------------------------------- */
+/** Runs the command again when the menu opens, unless it is still running. */
+void _wlmaker_root_menu_generator_handle_menu_open_changed(
+    struct wl_listener *listener_ptr,
+    __UNUSED__ void *data_ptr)
+{
+    wlmaker_root_menu_generator_t *generator_ptr = BS_CONTAINER_OF(
+        listener_ptr, wlmaker_root_menu_generator_t,
+        menu_open_changed_listener);
+    if (!wlmtk_menu_is_open(generator_ptr->menu_ptr) ||
+        NULL != generator_ptr->subprocess_handle_ptr) return;
+    if (!_wlmaker_root_menu_generator_start(
+            generator_ptr, generator_ptr->command_ptr)) {
+        bs_log(BS_ERROR, "Failed to run \"%s\" again",
+               generator_ptr->command_ptr);
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1262,6 +1340,11 @@ void _wlmaker_root_menu_generator_destroy(
     }
 
     wlmtk_util_disconnect_listener(&generator_ptr->menu_destroy_listener);
+    if (NULL != generator_ptr->command_ptr) {
+        wlmtk_util_disconnect_listener(
+            &generator_ptr->menu_open_changed_listener);
+        free(generator_ptr->command_ptr);
+    }
     free(generator_ptr);
 }
 
@@ -1288,6 +1371,16 @@ void _wlmaker_root_menu_generator_handle_terminated(
 {
     wlmaker_root_menu_generator_t *generator_ptr = userdata_ptr;
     wlmtk_menu_item_t *menu_item_ptr = NULL;
+
+    // Run again on open: the new contents replace the last ones.
+    while (wlmtk_menu_items_size(generator_ptr->menu_ptr) >
+           generator_ptr->fixed_items) {
+        wlmtk_menu_item_t *old_ptr = wlmtk_menu_item_at(
+            generator_ptr->menu_ptr,
+            wlmtk_menu_items_size(generator_ptr->menu_ptr) - 1);
+        wlmtk_menu_remove_item(generator_ptr->menu_ptr, old_ptr);
+        wlmtk_menu_item_destroy(old_ptr);
+    }
 
     if (0 != state) {
         if (INT_MIN != state) {
@@ -1555,6 +1648,30 @@ void test_generated_menu(bs_test_t *test_ptr)
     wl_display_run(server.wl_display_ptr);
     BS_TEST_VERIFY_NEQ(test_ptr, 0, wlmtk_menu_items_size(menu_ptr));
     wlmaker_root_menu_destroy(root_menu_ptr);
+
+    // A menu generated on open runs again each time it opens, and the new
+    // items replace the last ones (the command adds one item per run).
+    root_menu_ptr = wlmaker_root_menu_create(
+        &server,
+        bs_test_data_path(test_ptr, "menu-generate-on-open.plist"),
+        wsr,
+        msr);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, root_menu_ptr);
+    menu_ptr = wlmaker_root_menu_menu(root_menu_ptr);
+    _wlmaker_root_menu_test_wl_display_ptr = server.wl_display_ptr;
+    wl_display_run(server.wl_display_ptr);
+    BS_TEST_VERIFY_EQ(test_ptr, 1, wlmtk_menu_items_size(menu_ptr));
+    wlmtk_menu_set_open(menu_ptr, false);
+    wlmtk_menu_set_open(menu_ptr, true);
+    _wlmaker_root_menu_test_wl_display_ptr = server.wl_display_ptr;
+    wl_display_run(server.wl_display_ptr);
+    BS_TEST_VERIFY_EQ(test_ptr, 2, wlmtk_menu_items_size(menu_ptr));
+    wlmaker_root_menu_destroy(root_menu_ptr);
+    char counter[256];
+    const char *tmpdir_ptr = getenv("TMPDIR");
+    snprintf(counter, sizeof(counter), "%s/wlmaker-menu-on-open-%d",
+             NULL != tmpdir_ptr ? tmpdir_ptr : "/tmp", (int)getpid());
+    unlink(counter);
 
     // Exercise & verify that a menu can be generated from output of the
     // `wlmtool` command.
