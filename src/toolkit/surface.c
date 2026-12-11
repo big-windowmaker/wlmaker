@@ -775,15 +775,17 @@ void _wlmtk_surface_element_apply_clip(wlmtk_element_t *element_ptr)
         geometry = surface_ptr->wlr_xdg_surface_ptr->geometry;
     }
     bool crop = surface_ptr->clip_to_geometry && !wlr_box_empty(&geometry);
+    bool away = false;
     struct wlr_box box = geometry;
     if (element_ptr->clipped && !wlr_box_empty(&element_ptr->clip)) {
         box = element_ptr->clip;
         box.x += geometry.x;
         box.y += geometry.y;
-        // No overlap with the geometry: The parent hides the surface.
-        if (crop) wlr_box_intersection(&box, &box, &geometry);
+        // To the scene, an empty clip is none.
+        away = crop && !wlr_box_intersection(&box, &box, &geometry);
         crop = true;
     }
+    wlmtk_element_set_clipped_away(element_ptr, away);
     wlr_scene_subsurface_tree_set_clip(
         &surface_ptr->wlr_scene_tree_ptr->node, crop ? &box : NULL);
 }

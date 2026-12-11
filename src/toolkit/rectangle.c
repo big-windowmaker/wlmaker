@@ -432,6 +432,18 @@ void test_clip(bs_test_t *test_ptr)
     wlmtk_element_set_position(e_ptr, 30, 0);
     BS_TEST_VERIFY_EQ(test_ptr, 90, r_ptr->wlr_scene_rect_ptr->width);
 
+    // A clip beside the rectangle hides it, also once it is drawn anew.
+    clip = (struct wlr_box){ .x = 200, .width = 500, .height = 20 };
+    wlmtk_element_set_clip(&c.super_element, &clip);
+    BS_TEST_VERIFY_FALSE(test_ptr, r_ptr->wlr_scene_rect_ptr->node.enabled);
+    wlmtk_rectangle_set_size(r_ptr, 100, 50);
+    wlmtk_element_set_visible(e_ptr, false);
+    wlmtk_element_set_visible(e_ptr, true);
+    BS_TEST_VERIFY_FALSE(test_ptr, r_ptr->wlr_scene_rect_ptr->node.enabled);
+    wlmtk_rectangle_set_size(r_ptr, 300, 50);
+    BS_TEST_VERIFY_TRUE(test_ptr, r_ptr->wlr_scene_rect_ptr->node.enabled);
+    wlmtk_rectangle_set_size(r_ptr, 100, 50);
+
     // An empty clip hides it, while it stays visible to the toolkit.
     wlmtk_element_set_clip(&c.super_element, &(struct wlr_box){});
     BS_TEST_VERIFY_FALSE(test_ptr, r_ptr->wlr_scene_rect_ptr->node.enabled);

@@ -253,6 +253,8 @@ struct _wlmtk_element_t {
     int                       clip_x;
     /** See @ref wlmtk_element_t::clip_x. */
     int                       clip_y;
+    /** The clip is not empty, but shows nothing of the element. */
+    bool                      clipped_away;
     /** Whether the pointer is currently within the element's bounds. */
     bool                      pointer_inside;
 
@@ -384,6 +386,17 @@ struct wlr_box wlmtk_element_clip_leaf(
     wlmtk_element_t *element_ptr,
     int width,
     int height);
+
+/**
+ * For elements with a scene node, when applying a clip: Has the node disabled
+ * while the clip shows nothing of it.
+ *
+ * @param element_ptr
+ * @param clipped_away
+ */
+void wlmtk_element_set_clipped_away(
+    wlmtk_element_t *element_ptr,
+    bool clipped_away);
 
 /** Calls @ref wlmtk_container_invalidate_layout on the parent container. */
 void wlmtk_element_invalidate_parent_layout(wlmtk_element_t *element_ptr);

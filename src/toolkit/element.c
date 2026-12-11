@@ -346,11 +346,10 @@ struct wlr_box wlmtk_element_clip_leaf(
     int height)
 {
     struct wlr_box box = { .width = width, .height = height };
-    if (element_ptr->clipped &&
-        !wlr_box_intersection(&box, &box, &element_ptr->clip)) {
-        // Nothing to draw: The node gets disabled.
-        box = (struct wlr_box){ .width = width, .height = height };
-    }
+    bool away = element_ptr->clipped &&
+        !wlr_box_intersection(&box, &box, &element_ptr->clip);
+    if (away) box = (struct wlr_box){ .width = width, .height = height };
+    wlmtk_element_set_clipped_away(element_ptr, away);
     int x, y;
     wlmtk_element_get_position(element_ptr, &x, &y);
     element_ptr->clip_x = box.x;
@@ -360,6 +359,15 @@ struct wlr_box wlmtk_element_clip_leaf(
             element_ptr->wlr_scene_node_ptr, x + box.x, y + box.y);
     }
     return box;
+}
+
+/* ------------------------------------------------------------------------- */
+void wlmtk_element_set_clipped_away(
+    wlmtk_element_t *element_ptr,
+    bool clipped_away)
+{
+    element_ptr->clipped_away = clipped_away;
+    _wlmtk_element_update_enabled(element_ptr);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -473,6 +481,7 @@ void _wlmtk_element_update_enabled(wlmtk_element_t *element_ptr)
     wlr_scene_node_set_enabled(
         element_ptr->wlr_scene_node_ptr,
         element_ptr->visible &&
+        !element_ptr->clipped_away &&
         (!element_ptr->clipped || !wlr_box_empty(&element_ptr->clip)));
 }
 
