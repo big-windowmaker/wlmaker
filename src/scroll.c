@@ -619,6 +619,7 @@ static void _drop_into(
     int n = 1;
     if (column) {
         int from = wz_scroll_find(&from_ptr->s, id, NULL);
+        if (0 > from) return;
         int at = _drop_column_at(&to_ptr->s, &ctx, to_ptr->view, id, x, y);
         n = from_ptr->s.col[from].n;
         for (int r = 0; r < n; ++r) {
@@ -635,7 +636,7 @@ static void _drop_into(
         int width = w->rect.w;
         if (from_ptr != to_ptr) _window_take_out(w, false);
         _drop(&to_ptr->s, &ctx, to_ptr->view, id, width, x, y);
-        w->strip_ptr = to_ptr;
+        if (wz_scroll_has(&to_ptr->s, id)) w->strip_ptr = to_ptr;
     }
     if (from_ptr->workspace_ptr != to_ptr->workspace_ptr) {
         _raise_next(from_ptr);
@@ -1639,18 +1640,21 @@ void _strip_insert(strip_t *strip_ptr, scroll_window_t *w, int width)
         wz_scroll_find(s, (long)(intptr_t)w->slot_mate_ptr, NULL) : -1;
     bool maximized = wlmtk_window_is_maximized(w->window_ptr);
 
-    strip_ptr->opener_id = wz_scroll_active_id(s);
-    strip_ptr->opener_view = strip_ptr->view;
+    long opener_id = wz_scroll_active_id(s);
+    double opener_view = strip_ptr->view;
     if (0 > column || !wz_scroll_put(s, id, column, w->slot_row)) {
         wz_scroll_insert(
             s, id, width,
             remembered ? WZ_SCROLL_INSERT_COLUMN : p_ptr->insert);
+        if (!wz_scroll_has(s, id)) return;
         if (remembered) wz_scroll_move_to(s, id, w->slot_column);
         if (!remembered && maximized && !scroll_ptr->entering &&
             0 < strip_ptr->area_width) {
             wz_scroll_toggle_full(s, p_ptr, strip_ptr->area_width);
         }
     }
+    strip_ptr->opener_id = opener_id;
+    strip_ptr->opener_view = opener_view;
     strip_ptr->opened_id = remembered ? 0 : id;
     strip_ptr->keep_view = false;
     w->strip_ptr = strip_ptr;
@@ -2485,7 +2489,8 @@ static void _join(wlmaker_scroll_t *scroll_ptr)
         for (; i < end; ++i) {
             scroll_window_t *w = joining_ptr[i];
             w->joining_strip_ptr = NULL;
-            if (NULL == o) continue;
+            // A full strip takes no more: The window floats.
+            if (NULL == o || WZ_SCROLL_MAX_COLS <= strip_ptr->s.ncol) continue;
             const wz_scroll_params *p_ptr = &scroll_ptr->cfg_ptr->scroll_p;
             struct wlr_box area = wlmtk_desktop_get_usable_area(
                 scroll_ptr->server_ptr->desktop_ptr, o);

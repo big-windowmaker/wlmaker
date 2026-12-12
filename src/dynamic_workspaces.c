@@ -221,6 +221,7 @@ static struct wlr_output *_output_named(
     wlmaker_dynamic_workspaces_t *dw_ptr,
     const char *name_ptr)
 {
+    if (NULL == name_ptr) return NULL;
     struct wlr_output_layout_output *lo_ptr;
     wl_list_for_each(
         lo_ptr, &dw_ptr->server_ptr->wlr_output_layout_ptr->outputs, link) {
@@ -611,7 +612,8 @@ static void _house(wlmaker_dynamic_workspaces_t *dw_ptr)
         group_t other = _group(dw_ptr, lo_ptr->output);
         for (int i = 0; i < other.size && group.size < WORKSPACES_MAX; ++i) {
             entry_t *entry_ptr = _entry(dw_ptr, other.workspaces[i]);
-            if (NULL != entry_ptr &&
+            // Added while no output was there: It has no home yet.
+            if (NULL != entry_ptr && NULL != entry_ptr->home_name_ptr &&
                 0 != strcmp(entry_ptr->home_name_ptr, lo_ptr->output->name)) {
                 group.workspaces[group.size++] = other.workspaces[i];
             }
@@ -648,6 +650,8 @@ static void _house(wlmaker_dynamic_workspaces_t *dw_ptr)
             entry_ptr->was_shown = false;
         } else {
             group_t target = _group(dw_ptr, fallback_ptr);
+            if (NULL == entry_ptr->home_name_ptr &&
+                !_set_home(entry_ptr, fallback_ptr)) continue;
             wlmtk_desktop_set_workspace_output(
                 desktop_ptr, workspace_ptr, fallback_ptr);
             if (0 < target.size && _empty(target.workspaces[target.size - 1])) {
@@ -868,6 +872,11 @@ static void _gather(
             if (NULL == to_ptr) {
                 // Out of workspaces: With the windows of the last one.
                 group_t primary = _group(dw_ptr, primary_ptr);
+                if (0 == primary.size) {
+                    bs_log(BS_ERROR, "No workspace on %s for the windows of %s",
+                           primary_ptr->name, lo_ptr->output->name);
+                    continue;
+                }
                 to_ptr = primary.workspaces[primary.size - 1];
             }
             _transfer_windows(group.workspaces[i], to_ptr, NULL);
@@ -887,7 +896,8 @@ static void _gather(
         if (lo_ptr->output == primary_ptr) continue;
         group_t group = _group(dw_ptr, lo_ptr->output);
         for (int i = 0; i < group.size; ++i) {
-            _remove(dw_ptr, group.workspaces[i]);
+            // Windows left there (no workspace took them) keep theirs.
+            if (_empty(group.workspaces[i])) _remove(dw_ptr, group.workspaces[i]);
         }
     }
 }

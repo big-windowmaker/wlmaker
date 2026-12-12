@@ -582,8 +582,11 @@ bool wlmaker_server_bind_keys(
     if (NULL != profile_ptr) {
         bspl_object_t *object_ptr = bspl_create_object_from_plist_string(
             profile_ptr);
-        wlmaker_action_bind_more_keys(
-            handle_ptr, BS_ASSERT_NOTNULL(bspl_dict_from_object(object_ptr)));
+        bspl_dict_t *dict_ptr = bspl_dict_from_object(object_ptr);
+        if (NULL == dict_ptr ||
+            !wlmaker_action_bind_more_keys(handle_ptr, dict_ptr)) {
+            bs_log(BS_WARNING, "Failed to bind the keys of the zones profile");
+        }
         bspl_object_unref(object_ptr);
     }
 

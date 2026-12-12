@@ -876,6 +876,34 @@ static row_t *_row_at(wlmaker_overview_t *overview_ptr, double x, double y)
 }
 
 /* ------------------------------------------------------------------------- */
+/** A workspace looked up by @ref _has_workspace. */
+typedef struct {
+    /** The workspace. */
+    const wlmtk_workspace_t   *workspace_ptr;
+    /** Whether the desktop has it. */
+    bool                      found;
+} lookup_t;
+
+/** Callback of @ref _has_workspace, for each workspace. */
+static void _lookup(bs_dllist_node_t *dlnode_ptr, void *ud_ptr)
+{
+    lookup_t *lookup_ptr = ud_ptr;
+    if (wlmtk_workspace_from_dlnode(dlnode_ptr) == lookup_ptr->workspace_ptr) {
+        lookup_ptr->found = true;
+    }
+}
+
+/** Whether `workspace_ptr` is (still) one of the desktop's workspaces. */
+static bool _has_workspace(
+    wlmtk_desktop_t *desktop_ptr,
+    const wlmtk_workspace_t *workspace_ptr)
+{
+    lookup_t lookup = { .workspace_ptr = workspace_ptr };
+    wlmtk_desktop_for_each_workspace(desktop_ptr, _lookup, &lookup);
+    return lookup.found;
+}
+
+/* ------------------------------------------------------------------------- */
 /** Returns the window at the point, or NULL. */
 static hit_t *_hit_at(wlmaker_overview_t *overview_ptr, double x, double y)
 {
@@ -1541,6 +1569,13 @@ void _handle_window_unmapped(struct wl_listener *listener_ptr, void *data_ptr)
     if (data_ptr == overview_ptr->window_ptr) {
         _end_press(overview_ptr, true);
     }
+    // Until the next update, a click there finds nothing.
+    size_t kept = 0;
+    for (size_t i = 0; i < overview_ptr->hits; ++i) {
+        if (overview_ptr->hits_ptr[i].window_ptr == data_ptr) continue;
+        overview_ptr->hits_ptr[kept++] = overview_ptr->hits_ptr[i];
+    }
+    overview_ptr->hits = kept;
     wlmaker_overview_mark(overview_ptr);
 }
 
@@ -1552,6 +1587,21 @@ void _handle_workspace_changed(
 {
     wlmaker_overview_t *overview_ptr = BS_CONTAINER_OF(
         listener_ptr, wlmaker_overview_t, workspace_changed_listener);
+    wlmtk_desktop_t *desktop_ptr = overview_ptr->server_ptr->desktop_ptr;
+    // A removed workspace: Its rows and windows are out of the hit test until
+    // the next update, and a strip scrolled there stops.
+    for (size_t i = 0; i < overview_ptr->rows; ++i) {
+        if (_has_workspace(desktop_ptr, overview_ptr->rows_ptr[i].workspace_ptr)) {
+            continue;
+        }
+        overview_ptr->rows = 0;
+        overview_ptr->hits = 0;
+        break;
+    }
+    if (PRESS_STRIP == overview_ptr->press &&
+        !_has_workspace(desktop_ptr, overview_ptr->strip_workspace_ptr)) {
+        _end_press(overview_ptr, true);
+    }
     wlmaker_overview_mark(overview_ptr);
 }
 
