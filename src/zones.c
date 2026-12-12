@@ -431,29 +431,41 @@ static struct wlr_box _output_box(wlmaker_zones_t *zones_ptr,
 }
 
 /**
- * @return 1-based index of the current workspace, as in the configuration's
+ * @return 1-based index of the workspace, as in the configuration's
  * [Workspace N]. The toolkit already numbers workspaces from 1 (the index is
  * the list size once the workspace is added).
  */
-static int _workspace_number(wlmaker_zones_t *zones_ptr)
+static int _workspace_index(wlmtk_workspace_t *workspace_ptr)
 {
     const char *name_ptr;
     int index = 1;
-    wlmtk_workspace_get_details(
-        wlmtk_desktop_get_current_workspace(zones_ptr->server_ptr->desktop_ptr),
-        &name_ptr, &index);
+    wlmtk_workspace_get_details(workspace_ptr, &name_ptr, &index);
     return index < 1 ? 1 : index;
+}
+
+/** @return 1-based index of the current workspace. */
+static int _workspace_number(wlmaker_zones_t *zones_ptr)
+{
+    return _workspace_index(wlmtk_desktop_get_current_workspace(
+                                zones_ptr->server_ptr->desktop_ptr));
+}
+
+/** @return The layout in effect on the output and workspace `number`. */
+static const wz_layout_def *_layout_for(wlmaker_zones_t *zones_ptr,
+                                        struct wlr_output *output_ptr,
+                                        int number)
+{
+    if (NULL == output_ptr) return NULL;
+    struct wlr_box b = _output_box(zones_ptr, output_ptr);
+    return wz_config_layout_for_size(&zones_ptr->cfg, output_ptr->name,
+                                     number, b.width, b.height);
 }
 
 /** @return The layout in effect on the output (or picked by its shape). */
 static const wz_layout_def *_layout_of(wlmaker_zones_t *zones_ptr,
                                        struct wlr_output *output_ptr)
 {
-    if (NULL == output_ptr) return NULL;
-    struct wlr_box b = _output_box(zones_ptr, output_ptr);
-    return wz_config_layout_for_size(&zones_ptr->cfg, output_ptr->name,
-                                     _workspace_number(zones_ptr),
-                                     b.width, b.height);
+    return _layout_for(zones_ptr, output_ptr, _workspace_number(zones_ptr));
 }
 
 /** @return Whether automatic tiling is on for the output. */
@@ -1965,12 +1977,16 @@ static void _apply_rules(wlmaker_zones_t *zones_ptr, zones_window_t *w)
         w->rule_float = true;
         break;
     case WZ_RULE_ZONE: {
-        if (0 >= r->zone || _autotile_on(zones_ptr, o)) break;
+        // The window's workspace may not be the current one.
+        wlmtk_workspace_t *ws_ptr = wlmtk_window_get_workspace(window_ptr);
+        if (0 >= r->zone || NULL == o || NULL == ws_ptr) break;
+        int number = _workspace_index(ws_ptr);
+        if (wz_config_autotile_for(&zones_ptr->cfg, o->name, number)) break;
         wz_rect zones[ZONES_MAX];
         const wz_layout_def *l = NULL != r->layout ?
-            wz_config_layout(&zones_ptr->cfg, r->layout) : NULL;
-        int n = NULL != l ? _zones_of_tree(zones_ptr, o, l->tree, zones, NULL) :
-            _zones_for(zones_ptr, o, zones, NULL);
+            wz_config_layout(&zones_ptr->cfg, r->layout) :
+            _layout_for(zones_ptr, o, number);
+        int n = NULL != l ? _zones_of_tree(zones_ptr, o, l->tree, zones, NULL) : 0;
         if (r->zone <= n) _snap(zones_ptr, window_ptr, zones[r->zone - 1], r->zone - 1);
         break;
     }
@@ -4383,12 +4399,14 @@ void wlmaker_zones_reload(wlmaker_zones_t *zones_ptr)
 static void _wlmaker_zones_test_json_str(bs_test_t *test_ptr);
 static void _wlmaker_zones_test_rule_monitor(bs_test_t *test_ptr);
 static void _wlmaker_zones_test_rules_shown(bs_test_t *test_ptr);
+static void _wlmaker_zones_test_rule_zone_workspace(bs_test_t *test_ptr);
 
 /** Unit test cases. */
 static const bs_test_case_t _wlmaker_zones_test_cases[] = {
     { true, "json_str", _wlmaker_zones_test_json_str },
     { true, "rule_monitor", _wlmaker_zones_test_rule_monitor },
     { true, "rules_shown", _wlmaker_zones_test_rules_shown },
+    { true, "rule_zone_workspace", _wlmaker_zones_test_rule_zone_workspace },
     BS_TEST_CASE_SENTINEL()
 };
 
@@ -4558,6 +4576,47 @@ void _wlmaker_zones_test_rules_shown(bs_test_t *test_ptr)
 
     wlmtk_workspace_unmap_window(t->workspaces[1], w);
     wlmtk_window_destroy(w);
+    _zones_test_destroy(t);
+}
+
+/* ------------------------------------------------------------------------- */
+/** A zone rule on the other monitor follows that workspace's settings. */
+void _wlmaker_zones_test_rule_zone_workspace(bs_test_t *test_ptr)
+{
+    _zones_test_t *t = _zones_test_create();
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, t);
+    t->rule.action = WZ_RULE_ZONE;
+    t->rule.zone = 1;
+    // B's second workspace: numbered 2 on B, while the current one is 1.
+    static const struct wlmtk_tile_style tstyle = {};
+    wlmtk_workspace_t *ws_ptr = wlmtk_workspace_create(
+        t->server.wlr_output_layout_ptr, "B2", &tstyle);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, ws_ptr);
+    wlmtk_desktop_add_workspace(t->server.desktop_ptr, ws_ptr);
+    wlmtk_desktop_set_workspace_output(
+        t->server.desktop_ptr, ws_ptr, &t->outputs[1]);
+    // Automatic tiling only on workspace 1, where a zone rule yields to it.
+    wz_scope scope = { .workspace = 1, .autotile = 1, .algo = -1 };
+    t->zones.cfg.scopes = &scope;
+    t->zones.cfg.nscopes = 1;
+
+    wlmtk_fake_element_t *fe_ptr = wlmtk_fake_element_create();
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, fe_ptr);
+    wlmtk_fake_element_set_dimensions(fe_ptr, 40, 30);
+    wlmtk_window_t *w = wlmtk_test_window_create(&fe_ptr->element);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, w);
+    BS_TEST_VERIFY_TRUE(test_ptr, wlmtk_window_set_app_id(w, "probe", NULL));
+    wlmtk_workspace_map_window(ws_ptr, w);
+    wlmtk_workspace_set_window_position(ws_ptr, w, 1100, 20);
+
+    _rules_run(&t->zones);
+    BS_TEST_VERIFY_EQ(test_ptr, 0, _win(&t->zones, w, true)->zone);
+
+    wlmtk_workspace_unmap_window(ws_ptr, w);
+    wlmtk_window_destroy(w);
+    wlmtk_element_destroy(&fe_ptr->element);
+    t->zones.cfg.scopes = NULL;
+    t->zones.cfg.nscopes = 0;
     _zones_test_destroy(t);
 }
 
