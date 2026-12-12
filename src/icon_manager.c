@@ -203,26 +203,6 @@ struct _wlmaker_toplevel_icon_t {
     int                       xwl_height;
     /** Node in @ref wlmaker_icon_manager_t::xwl_icons. */
     struct wl_list            xwl_link;
-    /** Shape of the X11 icon window: The rectangles shown. None: All. */
-    struct wlr_box            *xwl_shape_ptr;
-    /** Number of rectangles at @ref wlmaker_toplevel_icon_t::xwl_shape_ptr. */
-    size_t                    xwl_shape_rects;
-    /** Scene node of the content that the shape is applied to. */
-    struct wlr_scene_node     *xwl_shaped_node_ptr;
-    /** Listener for the destroy signal of the shaped scene node. */
-    struct wl_listener        xwl_shaped_node_destroy_listener;
-    /** Copies of the surface, one per rectangle after the first. */
-    struct wlr_scene_tree     **xwl_shape_trees_ptr;
-    /** Number of copies, at `xwl_shape_trees_ptr`. */
-    size_t                    xwl_shape_trees;
-    /**
-     * Pending: Apply the shape again, to the content's new scene node. The
-     * shaped node goes when the tile moves (eg. placed on the Dock after the
-     * dock-app's first commits): Waiting for the next commit leaves the
-     * whole window shown (black around the shape) for as long as the
-     * dock-app does not draw, eg. wmusic without a player.
-     */
-    struct wl_event_source    *xwl_shape_idle_ptr;
 };
 
 static wlmaker_icon_manager_t *icon_manager_from_resource(
@@ -307,11 +287,6 @@ static void _wlmaker_toplevel_icon_handle_layer_new_popup(
     struct wl_listener *listener_ptr,
     void *data_ptr);
 static void _wlmaker_toplevel_icon_xwl_sync_position(
-    wlmaker_toplevel_icon_t *toplevel_icon_ptr);
-static void _wlmaker_toplevel_icon_xwl_apply_shape(
-    wlmaker_toplevel_icon_t *toplevel_icon_ptr,
-    bool force);
-static void _wlmaker_toplevel_icon_xwl_forget_shape_trees(
     wlmaker_toplevel_icon_t *toplevel_icon_ptr);
 static bool _wlmaker_toplevel_icon_content_has_pointer(
     wlmaker_toplevel_icon_t *toplevel_icon_ptr);
@@ -694,15 +669,6 @@ void wlmaker_toplevel_icon_destroy(
         wl_list_remove(&toplevel_icon_ptr->xwl_link);
         toplevel_icon_ptr->xwl_link.prev = NULL;
     }
-    _wlmaker_toplevel_icon_xwl_forget_shape_trees(toplevel_icon_ptr);
-    if (NULL != toplevel_icon_ptr->xwl_shape_idle_ptr) {
-        wl_event_source_remove(toplevel_icon_ptr->xwl_shape_idle_ptr);
-        toplevel_icon_ptr->xwl_shape_idle_ptr = NULL;
-    }
-    if (NULL != toplevel_icon_ptr->xwl_shape_ptr) {
-        free(toplevel_icon_ptr->xwl_shape_ptr);
-        toplevel_icon_ptr->xwl_shape_ptr = NULL;
-    }
 
     // Note: Not destroying toplevel_icon_ptr->resource, since that causes
     // cycles...
@@ -788,7 +754,6 @@ void handle_surface_commit(
             toplevel_icon_ptr->xwl_height = h;
             wlmtk_tile_set_content(&toplevel_icon_ptr->super_tile, e);
         }
-        _wlmaker_toplevel_icon_xwl_apply_shape(toplevel_icon_ptr, false);
         _wlmaker_toplevel_icon_xwl_sync_position(toplevel_icon_ptr);
         return;
     }
@@ -860,7 +825,6 @@ void _wlmaker_toplevel_icon_element_destroy(wlmtk_element_t *element_ptr)
             &toplevel_icon_ptr->surface_commit_listener);
 
         wlmtk_tile_set_content(&toplevel_icon_ptr->super_tile, NULL);
-        _wlmaker_toplevel_icon_xwl_forget_shape_trees(toplevel_icon_ptr);
         wlmtk_surface_destroy(toplevel_icon_ptr->content_surface_ptr);
         toplevel_icon_ptr->content_surface_ptr = NULL;
     }
@@ -1798,136 +1762,10 @@ void wlmaker_icon_manager_set_xwayland_shape(
     const struct wlr_box *rects_ptr,
     size_t rects)
 {
-    if (NULL == toplevel_icon_ptr) return;
-    if (NULL != toplevel_icon_ptr->xwl_shape_ptr) {
-        free(toplevel_icon_ptr->xwl_shape_ptr);
-        toplevel_icon_ptr->xwl_shape_ptr = NULL;
-    }
-    toplevel_icon_ptr->xwl_shape_rects = 0;
-    if (NULL != rects_ptr && 0 < rects) {
-        toplevel_icon_ptr->xwl_shape_ptr = logged_calloc(
-            rects, sizeof(struct wlr_box));
-        if (NULL != toplevel_icon_ptr->xwl_shape_ptr) {
-            memcpy(toplevel_icon_ptr->xwl_shape_ptr, rects_ptr,
-                   rects * sizeof(struct wlr_box));
-            toplevel_icon_ptr->xwl_shape_rects = rects;
-        }
-    }
-    _wlmaker_toplevel_icon_xwl_apply_shape(toplevel_icon_ptr, true);
-}
-
-/* ------------------------------------------------------------------------- */
-/** Applies the shape to the content's (new) scene node, from the idle loop. */
-static void _wlmaker_toplevel_icon_xwl_shape_idle(void *data_ptr)
-{
-    wlmaker_toplevel_icon_t *toplevel_icon_ptr = data_ptr;
-    toplevel_icon_ptr->xwl_shape_idle_ptr = NULL;
-    _wlmaker_toplevel_icon_xwl_apply_shape(toplevel_icon_ptr, false);
-}
-
-/* ------------------------------------------------------------------------- */
-/**
- * The shaped scene node goes (and the copies with it, as its children):
- * The content gets a new one (the tile moved). Its shape again, once this
- * round of the event loop is done, without waiting for a commit.
- */
-static void _wlmaker_toplevel_icon_handle_shaped_node_destroy(
-    struct wl_listener *listener_ptr,
-    __UNUSED__ void *data_ptr)
-{
-    wlmaker_toplevel_icon_t *toplevel_icon_ptr = BS_CONTAINER_OF(
-        listener_ptr, wlmaker_toplevel_icon_t,
-        xwl_shaped_node_destroy_listener);
-    wlmtk_util_disconnect_listener(
-        &toplevel_icon_ptr->xwl_shaped_node_destroy_listener);
-    if (NULL != toplevel_icon_ptr->xwl_shape_trees_ptr) {
-        free(toplevel_icon_ptr->xwl_shape_trees_ptr);
-        toplevel_icon_ptr->xwl_shape_trees_ptr = NULL;
-    }
-    toplevel_icon_ptr->xwl_shape_trees = 0;
-    toplevel_icon_ptr->xwl_shaped_node_ptr = NULL;
-    if (0 < toplevel_icon_ptr->xwl_shape_rects &&
-        NULL == toplevel_icon_ptr->xwl_shape_idle_ptr &&
-        NULL != toplevel_icon_ptr->icon_manager_ptr) {
-        toplevel_icon_ptr->xwl_shape_idle_ptr = wl_event_loop_add_idle(
-            wl_display_get_event_loop(
-                toplevel_icon_ptr->icon_manager_ptr->wl_display_ptr),
-            _wlmaker_toplevel_icon_xwl_shape_idle, toplevel_icon_ptr);
-    }
-}
-
-/* ------------------------------------------------------------------------- */
-/** Destroys the copies of the surface, and forgets the shaped node. */
-void _wlmaker_toplevel_icon_xwl_forget_shape_trees(
-    wlmaker_toplevel_icon_t *toplevel_icon_ptr)
-{
-    for (size_t i = 0; i < toplevel_icon_ptr->xwl_shape_trees; ++i) {
-        if (NULL != toplevel_icon_ptr->xwl_shape_trees_ptr[i]) {
-            wlr_scene_node_destroy(
-                &toplevel_icon_ptr->xwl_shape_trees_ptr[i]->node);
-        }
-    }
-    if (NULL != toplevel_icon_ptr->xwl_shaped_node_ptr) {
-        wlmtk_util_disconnect_listener(
-            &toplevel_icon_ptr->xwl_shaped_node_destroy_listener);
-    }
-    if (NULL != toplevel_icon_ptr->xwl_shape_trees_ptr) {
-        free(toplevel_icon_ptr->xwl_shape_trees_ptr);
-        toplevel_icon_ptr->xwl_shape_trees_ptr = NULL;
-    }
-    toplevel_icon_ptr->xwl_shape_trees = 0;
-    toplevel_icon_ptr->xwl_shaped_node_ptr = NULL;
-}
-
-/* ------------------------------------------------------------------------- */
-/**
- * Shows only the shape of the X11 icon window, as Window Maker does: The
- * surface clipped to its first rectangle, and one more copy of it for each
- * further rectangle, clipped to that one. Again whenever the content gets a
- * new scene node (eg. moved to another dock).
- *
- * @param toplevel_icon_ptr
- * @param force               Also if applied to this scene node already.
- */
-void _wlmaker_toplevel_icon_xwl_apply_shape(
-    wlmaker_toplevel_icon_t *toplevel_icon_ptr,
-    bool force)
-{
-    if (NULL == toplevel_icon_ptr->content_surface_ptr ||
-        NULL == toplevel_icon_ptr->wlr_xwayland_surface_ptr) return;
-    struct wlr_scene_node *node_ptr = wlmtk_surface_element(
-        toplevel_icon_ptr->content_surface_ptr)->wlr_scene_node_ptr;
-    if (NULL == node_ptr) return;
-    if (node_ptr == toplevel_icon_ptr->xwl_shaped_node_ptr && !force) return;
-    if (0 == toplevel_icon_ptr->xwl_shape_rects &&
-        NULL == toplevel_icon_ptr->xwl_shaped_node_ptr && !force) return;
-
-    _wlmaker_toplevel_icon_xwl_forget_shape_trees(toplevel_icon_ptr);
-    toplevel_icon_ptr->xwl_shaped_node_ptr = node_ptr;
-    wlmtk_util_connect_listener_signal(
-        &node_ptr->events.destroy,
-        &toplevel_icon_ptr->xwl_shaped_node_destroy_listener,
-        _wlmaker_toplevel_icon_handle_shaped_node_destroy);
-
-    size_t n = toplevel_icon_ptr->xwl_shape_rects;
+    if (NULL == toplevel_icon_ptr ||
+        NULL == toplevel_icon_ptr->content_surface_ptr) return;
     wlmtk_surface_set_shape(
-        toplevel_icon_ptr->content_surface_ptr,
-        0 < n ? &toplevel_icon_ptr->xwl_shape_ptr[0] : NULL);
-    if (1 >= n) return;
-
-    toplevel_icon_ptr->xwl_shape_trees_ptr = logged_calloc(
-        n - 1, sizeof(struct wlr_scene_tree *));
-    if (NULL == toplevel_icon_ptr->xwl_shape_trees_ptr) return;
-    toplevel_icon_ptr->xwl_shape_trees = n - 1;
-    struct wlr_scene_tree *parent_ptr = wlr_scene_tree_from_node(node_ptr);
-    for (size_t i = 1; i < n; ++i) {
-        struct wlr_scene_tree *t_ptr = wlr_scene_subsurface_tree_create(
-            parent_ptr, toplevel_icon_ptr->wlr_surface_ptr);
-        toplevel_icon_ptr->xwl_shape_trees_ptr[i - 1] = t_ptr;
-        if (NULL == t_ptr) continue;
-        wlr_scene_subsurface_tree_set_clip(
-            &t_ptr->node, &toplevel_icon_ptr->xwl_shape_ptr[i]);
-    }
+        toplevel_icon_ptr->content_surface_ptr, rects_ptr, rects);
 }
 
 /* ------------------------------------------------------------------------- */
