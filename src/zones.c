@@ -62,6 +62,7 @@ void wlmaker_zones_command(__UNUSED__ wlmaker_zones_t *zones_ptr,
 #include <wlr/types/wlr_keyboard.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_output_layout.h>
+#include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/util/edges.h>
 #undef WLR_USE_UNSTABLE
@@ -1884,12 +1885,16 @@ static int _by_order(const void *a, const void *b)
     return x->order < y->order ? -1 : x->order > y->order;
 }
 
-/** Moves the window into the output, at the same relative place. */
+/**
+ * Moves the window from one output into another, at the same relative place.
+ * Take `from_ptr` before transferring the window: the transfer keeps its
+ * position, but a workspace bound to an output gives it that output.
+ */
 static void _move_to_output(wlmaker_zones_t *zones_ptr,
                             wlmtk_window_t *window_ptr,
+                            struct wlr_output *from_ptr,
                             struct wlr_output *to_ptr)
 {
-    struct wlr_output *from_ptr = wlmtk_window_get_wlr_output(window_ptr);
     if (NULL == to_ptr || from_ptr == to_ptr) return;
     struct wlr_box b = wlmtk_window_get_bounding_box(window_ptr);
     struct wlr_box ua = NULL != from_ptr ? wlmtk_desktop_get_usable_area(
@@ -1950,7 +1955,7 @@ static void _apply_rules(wlmaker_zones_t *zones_ptr, zones_window_t *w)
                     NULL != wlmtk_workspace_get_wlr_output(ws_ptr)) {
                     wlmtk_workspace_transfer_window(window_ptr, ws_ptr);
                 }
-                _move_to_output(zones_ptr, window_ptr, lo->output);
+                _move_to_output(zones_ptr, window_ptr, o, lo->output);
                 o = lo->output;
             }
         }
@@ -4367,10 +4372,12 @@ void wlmaker_zones_reload(wlmaker_zones_t *zones_ptr)
 /* == Unit tests =========================================================== */
 
 static void _wlmaker_zones_test_json_str(bs_test_t *test_ptr);
+static void _wlmaker_zones_test_rule_monitor(bs_test_t *test_ptr);
 
 /** Unit test cases. */
 static const bs_test_case_t _wlmaker_zones_test_cases[] = {
     { true, "json_str", _wlmaker_zones_test_json_str },
+    { true, "rule_monitor", _wlmaker_zones_test_rule_monitor },
     BS_TEST_CASE_SENTINEL()
 };
 
@@ -4397,6 +4404,125 @@ void _wlmaker_zones_test_json_str(bs_test_t *test_ptr)
         _json_str(&j, t[i].in_ptr);
         BS_TEST_VERIFY_STREQ(test_ptr, t[i].out_ptr, out);
     }
+}
+
+/** Outputs A and B side by side, each showing a workspace bound to it. */
+typedef struct {
+    /** The display. */
+    struct wl_display         *wl_display_ptr;
+    /** The scene of the desktop. */
+    struct wlr_scene          *wlr_scene_ptr;
+    /** Outputs A and B. */
+    struct wlr_output         outputs[2];
+    /** The workspaces bound to A and B. */
+    wlmtk_workspace_t         *workspaces[2];
+    /** Only the desktop and the output layout. */
+    wlmaker_server_t          server;
+    /** Zones on that server, without a panel or scrolling. */
+    wlmaker_zones_t           zones;
+    /** The one rule of the configuration. */
+    wz_rule                   rule;
+} _zones_test_t;
+
+static void _zones_test_destroy(_zones_test_t *t);
+
+/** @return The fixture, with the one rule enabled, or NULL on error. */
+static _zones_test_t *_zones_test_create(void)
+{
+    _zones_test_t *t = logged_calloc(1, sizeof(_zones_test_t));
+    if (NULL == t) return NULL;
+    t->wl_display_ptr = wl_display_create();
+    t->wlr_scene_ptr = wlr_scene_create();
+    if (NULL == t->wl_display_ptr || NULL == t->wlr_scene_ptr) goto error;
+    t->server.wlr_output_layout_ptr = wlr_output_layout_create(
+        t->wl_display_ptr);
+    static const struct wlmtk_desktop_style style = {};
+    t->server.desktop_ptr = wlmtk_desktop_create(
+        t->wlr_scene_ptr, &style, t->server.wlr_output_layout_ptr);
+    if (NULL == t->server.desktop_ptr) goto error;
+    static char *names[] = { "A", "B" };
+    static const struct wlmtk_tile_style tstyle = {};
+    for (int i = 0; i < 2; ++i) {
+        t->outputs[i] = (struct wlr_output){
+            .name = names[i], .width = 1024, .height = 768, .scale = 1 };
+        wlmtk_test_wlr_output_init(&t->outputs[i]);
+        wlr_output_layout_add_auto(
+            t->server.wlr_output_layout_ptr, &t->outputs[i]);
+        t->workspaces[i] = wlmtk_workspace_create(
+            t->server.wlr_output_layout_ptr, names[i], &tstyle);
+        if (NULL == t->workspaces[i]) goto error;
+        wlmtk_desktop_add_workspace(t->server.desktop_ptr, t->workspaces[i]);
+        wlmtk_desktop_set_workspace_output(
+            t->server.desktop_ptr, t->workspaces[i], &t->outputs[i]);
+    }
+    t->zones.server_ptr = &t->server;
+    wz_config_defaults(&t->zones.cfg);
+    t->zones.cfg.rules_enabled = 1;
+    t->zones.cfg.rules = &t->rule;
+    t->zones.cfg.nrules = 1;
+    static char id[] = "probe";
+    t->rule = (wz_rule){ .id = id, .wm_class = id, .action = WZ_RULE_FLOAT };
+    return t;
+
+error:
+    _zones_test_destroy(t);
+    return NULL;
+}
+
+/** Destroys the fixture. */
+static void _zones_test_destroy(_zones_test_t *t)
+{
+    t->zones.cfg.rules = NULL;
+    t->zones.cfg.nrules = 0;
+    wz_config_free(&t->zones.cfg);
+    if (NULL != t->server.desktop_ptr) {
+        wlmtk_desktop_destroy(t->server.desktop_ptr);
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (NULL == t->outputs[i].name) continue;
+        wlr_output_layout_remove(
+            t->server.wlr_output_layout_ptr, &t->outputs[i]);
+    }
+    if (NULL != t->server.wlr_output_layout_ptr) {
+        wlr_output_layout_destroy(t->server.wlr_output_layout_ptr);
+    }
+    if (NULL != t->wl_display_ptr) wl_display_destroy(t->wl_display_ptr);
+    if (NULL != t->wlr_scene_ptr) {
+        wlr_scene_node_destroy(&t->wlr_scene_ptr->tree.node);
+    }
+    free(t);
+}
+
+/* ------------------------------------------------------------------------- */
+/** A rule's monitor moves a floating window there, and its workspace. */
+void _wlmaker_zones_test_rule_monitor(bs_test_t *test_ptr)
+{
+    _zones_test_t *t = _zones_test_create();
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, t);
+    static char monitor[] = "B";
+    t->rule.monitor = monitor;
+
+    wlmtk_fake_element_t *fe_ptr = wlmtk_fake_element_create();
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, fe_ptr);
+    wlmtk_fake_element_set_dimensions(fe_ptr, 40, 30);
+    wlmtk_window_t *w = wlmtk_test_window_create(&fe_ptr->element);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, w);
+    BS_TEST_VERIFY_TRUE(test_ptr, wlmtk_window_set_app_id(w, "probe", NULL));
+    wlmtk_workspace_map_window(t->workspaces[0], w);
+    wlmtk_workspace_set_window_position(t->workspaces[0], w, 10, 20);
+
+    _apply_rules(&t->zones, _win(&t->zones, w, true));
+    BS_TEST_VERIFY_EQ(test_ptr, t->workspaces[1], wlmtk_window_get_workspace(w));
+    struct wlr_box b = wlmtk_window_get_bounding_box(w);
+    BS_TEST_VERIFY_EQ(
+        test_ptr, &t->outputs[1], wlr_output_layout_output_at(
+            t->server.wlr_output_layout_ptr,
+            b.x + b.width / 2.0, b.y + b.height / 2.0));
+
+    wlmtk_workspace_unmap_window(wlmtk_window_get_workspace(w), w);
+    wlmtk_window_destroy(w);
+    wlmtk_element_destroy(&fe_ptr->element);
+    _zones_test_destroy(t);
 }
 
 #endif  // WLMAKER_HAVE_ZONES
