@@ -508,4 +508,3 @@ void _handle_frame_done(struct wl_listener *listener_ptr, void *data_ptr)
 }
 
 /* == End of mirror.c ====================================================== */
-

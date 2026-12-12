@@ -2,8 +2,8 @@
 /**
  * @file overview.h
  *
- * What a swipe on a touchpad (or a drag with the middle button) moves in the
- * scrolling mode: sideways the strip, up and down the workspaces.
+ * Overview of the scrolling mode: the workspaces of each output, zoomed out,
+ * with live windows to pick, drag or scroll through.
  *
  * @copyright
  * Copyright (c) 2026 Big WindowMaker
