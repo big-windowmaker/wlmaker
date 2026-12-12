@@ -955,6 +955,9 @@ void _wlm_wsmgr_client_manager_handle_commit(
     struct _wlm_wsmgr_client *client_ptr =
         wl_resource_get_user_data(wl_resource_ptr);
     if (NULL == client_ptr) return;
+    // The lock screen stays where it is: A client cannot switch behind it.
+    bool locked = wlmtk_desktop_locked(
+        client_ptr->workspace_manager_ptr->desktop_ptr);
 
     for (bs_dllist_node_t *dlnode_ptr = client_ptr->workspace_handles.head_ptr;
          NULL != dlnode_ptr;
@@ -964,6 +967,7 @@ void _wlm_wsmgr_client_manager_handle_commit(
                 dlnode_ptr, struct _wlm_wsmgr_workspace_handle, client_dlnode);
         if (!workspace_handle_ptr->activate) continue;
         workspace_handle_ptr->activate = false;
+        if (locked) continue;
         wlmtk_desktop_switch_to_workspace(
             client_ptr->workspace_manager_ptr->desktop_ptr,
             workspace_handle_ptr->workspace_ptr->wlmtk_workspace_ptr);

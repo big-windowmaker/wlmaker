@@ -66,6 +66,11 @@ typedef struct {
     /** Triggers when a window is unmapped from a workspace. */
     struct wl_signal          window_unmapped;
     /**
+     * Triggers when a mapped window moved to another workspace, after the
+     * move. Data: The `wlmtk_window_t`.
+     */
+    struct wl_signal          window_transferred;
+    /**
      * Interactive move of a window: begins, moves and ends. For window
      * organizers (zones, snapping). Data: @ref wlmtk_window_move_event_t.
      */

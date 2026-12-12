@@ -260,6 +260,9 @@ static bool _wlmtk_workspace_release_window(
 static void _wlmtk_workspace_remove_window(
     wlmtk_workspace_t *workspace_ptr,
     wlmtk_window_t *window_ptr);
+static void _wlmtk_workspace_reactivate(
+    wlmtk_workspace_t *workspace_ptr,
+    wlmtk_window_t *window_ptr);
 static void _wlmtk_workspace_refocus_moved_window(
     wlmtk_workspace_t *workspace_ptr,
     wlmtk_container_t *container_ptr,
@@ -685,7 +688,7 @@ void wlmtk_workspace_unmap_window(wlmtk_workspace_t *workspace_ptr,
 
     if (need_activation) {
         // FIXME: What about raising?
-        wlmtk_workspace_activate_window(
+        _wlmtk_workspace_reactivate(
             workspace_ptr, _wlmtk_workspace_topmost_visible_window(workspace_ptr));
     }
 }
@@ -708,16 +711,18 @@ void wlmtk_workspace_transfer_window(
         &to_ptr->windows, wlmtk_dlnode_from_window(window_ptr));
     wlmtk_window_set_workspace(window_ptr, to_ptr);
     if (!wlmtk_window_is_minimized(window_ptr)) {
-        if (to_ptr->enabled) {
-            wlmtk_workspace_activate_window(to_ptr, window_ptr);
-        } else {
-            to_ptr->formerly_activated_window_ptr = window_ptr;
-        }
+        _wlmtk_workspace_reactivate(to_ptr, window_ptr);
     }
 
     if (need_activation) {
-        wlmtk_workspace_activate_window(
+        _wlmtk_workspace_reactivate(
             from_ptr, _wlmtk_workspace_topmost_visible_window(from_ptr));
+    }
+
+    if (NULL != to_ptr->desktop_ptr) {
+        wl_signal_emit(
+            &wlmtk_desktop_events(to_ptr->desktop_ptr)->window_transferred,
+            window_ptr);
     }
 }
 
@@ -772,7 +777,7 @@ void wlmtk_workspace_window_to_fullscreen(
         // Fullscreen, but stacked with the other windows (another window is
         // activated): Already in the window container.
         wlmtk_workspace_raise_window(workspace_ptr, window_ptr);
-        wlmtk_workspace_activate_window(workspace_ptr, window_ptr);
+        _wlmtk_workspace_reactivate(workspace_ptr, window_ptr);
 
     } else {
         BS_ASSERT(
@@ -1093,11 +1098,35 @@ void _wlmtk_workspace_refocus_moved_window(
     wlmtk_window_t *window_ptr)
 {
     if (workspace_ptr->activated_window_ptr != window_ptr) {
-        wlmtk_workspace_activate_window(workspace_ptr, window_ptr);
+        _wlmtk_workspace_reactivate(workspace_ptr, window_ptr);
         return;
     }
     wlmtk_container_set_keyboard_focus_element(
         container_ptr, wlmtk_window_element(window_ptr), true);
+}
+
+/* ------------------------------------------------------------------------- */
+/**
+ * Activates `window_ptr` after the workspace's windows changed, without
+ * taking the focus from the current workspace.
+ *
+ * @ref wlmtk_workspace_activate_window switches to a disabled workspace that
+ * is shown on another output: right for the user's click, wrong for a window
+ * closed, moved or made fullscreen there. A disabled workspace only notes
+ * `window_ptr`, for when it is enabled.
+ *
+ * @param workspace_ptr
+ * @param window_ptr          May be NULL.
+ */
+void _wlmtk_workspace_reactivate(
+    wlmtk_workspace_t *workspace_ptr,
+    wlmtk_window_t *window_ptr)
+{
+    if (workspace_ptr->enabled) {
+        wlmtk_workspace_activate_window(workspace_ptr, window_ptr);
+    } else {
+        workspace_ptr->formerly_activated_window_ptr = window_ptr;
+    }
 }
 
 /* ------------------------------------------------------------------------- */

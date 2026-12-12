@@ -265,6 +265,7 @@ wlmtk_desktop_t *wlmtk_desktop_create(
     wl_signal_init(&desktop_ptr->events.unlock_event);
     wl_signal_init(&desktop_ptr->events.window_mapped);
     wl_signal_init(&desktop_ptr->events.window_unmapped);
+    wl_signal_init(&desktop_ptr->events.window_transferred);
     wl_signal_init(&desktop_ptr->events.window_move_begin);
     wl_signal_init(&desktop_ptr->events.window_move_motion);
     wl_signal_init(&desktop_ptr->events.window_move_end);
@@ -420,7 +421,8 @@ void wlmtk_desktop_switch_to_workspace(
     if (NULL != workspace_ptr) {
         BS_ASSERT(desktop_ptr == wlmtk_workspace_get_desktop(workspace_ptr));
         if (NULL != former_ptr) wlmtk_workspace_enable(former_ptr, false);
-        wlmtk_workspace_enable(workspace_ptr, true);
+        // Locked: The unlock enables the current workspace.
+        if (!desktop_ptr->locked) wlmtk_workspace_enable(workspace_ptr, true);
     }
 
     wl_signal_emit(
@@ -1148,6 +1150,7 @@ static void test_stacking(bs_test_t *test_ptr);
 static void test_overview(bs_test_t *test_ptr);
 static void test_workspaces(bs_test_t *test_ptr);
 static void test_output_workspaces(bs_test_t *test_ptr);
+static void test_output_focus(bs_test_t *test_ptr);
 static void test_layout(bs_test_t *test_ptr);
 static void test_layout_across_layers(bs_test_t *test_ptr);
 static void test_focus_follows_pointer(bs_test_t *test_ptr);
@@ -1159,6 +1162,7 @@ static const bs_test_case_t _wlmtk_desktop_test_cases[] = {
     { 1, "overview", test_overview },
     { 1, "workspaces", test_workspaces },
     { 1, "output_workspaces", test_output_workspaces },
+    { 1, "output_focus", test_output_focus },
     { 1, "layout", test_layout },
     { 1, "layout_across_layers", test_layout_across_layers },
     { 1, "focus_follows_pointer", test_focus_follows_pointer },
@@ -1620,6 +1624,100 @@ void test_output_workspaces(bs_test_t *test_ptr)
     BS_TEST_VERIFY_FALSE(test_ptr, wlmtk_workspace_shown(ws[0]));
     BS_TEST_VERIFY_FALSE(test_ptr, wlmtk_workspace_shown(ws[2]));
 
+    wlmtk_desktop_destroy(d);
+    wlr_output_layout_remove(c->wlr_output_layout_ptr, &o2);
+    wlr_output_layout_remove(c->wlr_output_layout_ptr, &o1);
+}
+
+/* ------------------------------------------------------------------------- */
+/** Window changes on the other output, and a lock, leave the focus alone. */
+void test_output_focus(bs_test_t *test_ptr)
+{
+    struct _wlmtk_desktop_test_context *c = bs_test_context(test_ptr);
+    wlmtk_desktop_t *d = wlmtk_desktop_create(
+        c->wlr_scene_ptr, &c->style, c->wlr_output_layout_ptr);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, d);
+
+    struct wlr_output o1 = { .width = 1024, .height = 768, .scale = 1 };
+    wlmtk_test_wlr_output_init(&o1);
+    wlr_output_layout_add_auto(c->wlr_output_layout_ptr, &o1);
+    struct wlr_output o2 = { .width = 640, .height = 480, .scale = 1 };
+    wlmtk_test_wlr_output_init(&o2);
+    wlr_output_layout_add_auto(c->wlr_output_layout_ptr, &o2);
+    static const struct wlmtk_tile_style tstyle = {};
+    wlmtk_workspace_t *ws[2];
+    for (int i = 0; i < 2; ++i) {
+        ws[i] = wlmtk_workspace_create(c->wlr_output_layout_ptr, "w", &tstyle);
+        BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, ws[i]);
+        wlmtk_desktop_add_workspace(d, ws[i]);
+        wlmtk_desktop_set_workspace_output(d, ws[i], 0 == i ? &o1 : &o2);
+    }
+    wlmtk_window_t *w1 = wlmtk_test_window_create(NULL);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, w1);
+    wlmtk_window_t *w2 = wlmtk_test_window_create(NULL);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, w2);
+    wlmtk_workspace_map_window(ws[1], w1);
+    wlmtk_workspace_map_window(ws[1], w2);
+    wlmtk_desktop_switch_to_workspace(d, ws[0]);
+    BS_TEST_VERIFY_FALSE(test_ptr, wlmtk_window_is_activated(w2));
+
+    // Closing the window last used there: The focus stays on ws[0].
+    wlmtk_workspace_unmap_window(ws[1], w2);
+    BS_TEST_VERIFY_EQ(test_ptr, ws[0], wlmtk_desktop_get_current_workspace(d));
+    BS_TEST_VERIFY_FALSE(test_ptr, wlmtk_window_is_activated(w1));
+
+    // Switching while locked enables (and activates) nothing; the unlock does.
+    wlmtk_container_t lock;
+    BS_TEST_VERIFY_TRUE_OR_RETURN(test_ptr, wlmtk_container_init(&lock));
+    BS_TEST_VERIFY_TRUE(test_ptr, wlmtk_desktop_lock(d, &lock.super_element));
+    wlmtk_desktop_switch_to_workspace(d, ws[1]);
+    BS_TEST_VERIFY_FALSE(test_ptr, wlmtk_workspace_enabled(ws[1]));
+    BS_TEST_VERIFY_FALSE(test_ptr, wlmtk_window_is_activated(w1));
+    BS_TEST_VERIFY_TRUE(test_ptr, wlmtk_desktop_unlock(d, &lock.super_element));
+    BS_TEST_VERIFY_TRUE(test_ptr, wlmtk_workspace_enabled(ws[1]));
+    BS_TEST_VERIFY_TRUE(test_ptr, wlmtk_window_is_activated(w1));
+    wlmtk_container_fini(&lock);
+
+    // On the other output, a fullscreen window stacked below another one.
+    wlmtk_fake_element_t *fe3 = wlmtk_fake_element_create();
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, fe3);
+    wlmtk_fake_element_set_dimensions(fe3, 100, 100);
+    wlmtk_window_t *w3 = wlmtk_test_window_create(&fe3->element);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, w3);
+    wlmtk_fake_element_t *fe4 = wlmtk_fake_element_create();
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, fe4);
+    wlmtk_fake_element_set_dimensions(fe4, 100, 100);
+    wlmtk_window_t *w4 = wlmtk_test_window_create(&fe4->element);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, w4);
+    wlmtk_workspace_map_window(ws[0], w3);
+    wlmtk_window_commit_fullscreen(w3, true);
+    wlmtk_fake_element_set_dimensions(fe3, 1024, 768);
+    wlmtk_workspace_map_window(ws[0], w4);
+    wlmtk_desktop_switch_to_workspace(d, ws[1]);
+
+    // It leaves fullscreen there: The focus stays.
+    wlmtk_window_commit_fullscreen(w3, false);
+    BS_TEST_VERIFY_EQ(test_ptr, ws[1], wlmtk_desktop_get_current_workspace(d));
+
+    // The window last used there moves here: Signalled, the focus stays.
+    wlmtk_util_test_listener_t l = {};
+    wlmtk_util_connect_test_listener(
+        &wlmtk_desktop_events(d)->window_transferred, &l);
+    wlmtk_workspace_transfer_window(w4, ws[1]);
+    BS_TEST_VERIFY_EQ(test_ptr, 1, l.calls);
+    BS_TEST_VERIFY_EQ(test_ptr, w4, l.last_data_ptr);
+    BS_TEST_VERIFY_EQ(test_ptr, ws[1], wlmtk_desktop_get_current_workspace(d));
+    wlmtk_util_disconnect_test_listener(&l);
+
+    wlmtk_workspace_unmap_window(ws[1], w4);
+    wlmtk_workspace_unmap_window(ws[0], w3);
+    wlmtk_workspace_unmap_window(ws[1], w1);
+    wlmtk_window_destroy(w4);
+    wlmtk_element_destroy(&fe4->element);
+    wlmtk_window_destroy(w3);
+    wlmtk_element_destroy(&fe3->element);
+    wlmtk_window_destroy(w2);
+    wlmtk_window_destroy(w1);
     wlmtk_desktop_destroy(d);
     wlr_output_layout_remove(c->wlr_output_layout_ptr, &o2);
     wlr_output_layout_remove(c->wlr_output_layout_ptr, &o1);

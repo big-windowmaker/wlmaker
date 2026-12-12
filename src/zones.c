@@ -342,6 +342,8 @@ struct _wlmaker_zones_t {
     struct wl_listener        window_mapped_listener;
     /** Listener for @ref wlmtk_desktop_events_t::window_unmapped. */
     struct wl_listener        window_unmapped_listener;
+    /** Listener for @ref wlmtk_desktop_events_t::window_transferred. */
+    struct wl_listener        window_transferred_listener;
     /** Listener for @ref wlmtk_desktop_events_t::workspace_changed. */
     struct wl_listener        workspace_changed_listener;
     /** Listener for @ref wlmtk_desktop_events_t::usable_area_changed. */
@@ -2547,6 +2549,16 @@ static void _wlmaker_zones_handle_window_unmapped(
     _wlmaker_zones_tile_mark(zones_ptr);
 }
 
+/** A window moved to another workspace: It leaves the tiling there. */
+static void _wlmaker_zones_handle_window_transferred(
+    struct wl_listener *listener_ptr, void *data_ptr)
+{
+    wlmaker_zones_t *zones_ptr = BS_CONTAINER_OF(
+        listener_ptr, wlmaker_zones_t, window_transferred_listener);
+    _tsets_forget(zones_ptr, data_ptr);
+    _wlmaker_zones_tile_mark(zones_ptr);
+}
+
 /** The workspace changed. */
 /**
  * The usable area changed (the Dock, the Clip or a panel moved, appeared or
@@ -4161,6 +4173,9 @@ wlmaker_zones_t *wlmaker_zones_create(wlmaker_server_t *server_ptr)
         &zones_ptr->window_mapped_listener, _wlmaker_zones_handle_window_mapped);
     wlmtk_util_connect_listener_signal(&e->window_unmapped,
         &zones_ptr->window_unmapped_listener, _wlmaker_zones_handle_window_unmapped);
+    wlmtk_util_connect_listener_signal(&e->window_transferred,
+        &zones_ptr->window_transferred_listener,
+        _wlmaker_zones_handle_window_transferred);
     wlmtk_util_connect_listener_signal(&e->workspace_changed,
         &zones_ptr->workspace_changed_listener, _wlmaker_zones_handle_workspace_changed);
     wlmtk_util_connect_listener_signal(&e->usable_area_changed,
@@ -4252,6 +4267,7 @@ void wlmaker_zones_destroy(wlmaker_zones_t *zones_ptr)
     wlmtk_util_disconnect_listener(&zones_ptr->output_layout_change_listener);
     wlmtk_util_disconnect_listener(&zones_ptr->usable_area_listener);
     wlmtk_util_disconnect_listener(&zones_ptr->workspace_changed_listener);
+    wlmtk_util_disconnect_listener(&zones_ptr->window_transferred_listener);
     wlmtk_util_disconnect_listener(&zones_ptr->window_unmapped_listener);
     wlmtk_util_disconnect_listener(&zones_ptr->window_mapped_listener);
     wlmtk_util_disconnect_listener(&zones_ptr->resize_end_listener);
