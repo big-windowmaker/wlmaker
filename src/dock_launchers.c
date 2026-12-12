@@ -1161,7 +1161,7 @@ void _wlmaker_dock_app_bring_here(wlmtk_window_t *window_ptr, void *ud_ptr)
     wlmtk_workspace_t *workspace_ptr = wlmtk_window_get_workspace(window_ptr);
     if (NULL == workspace_ptr) return;
     if (workspace_ptr != arg_ptr->workspace_ptr) {
-        wlmtk_workspace_transfer_window(window_ptr, arg_ptr->workspace_ptr);
+        wlmtk_workspace_send_window(window_ptr, arg_ptr->workspace_ptr);
     }
     wlmtk_workspace_raise_window(arg_ptr->workspace_ptr, window_ptr);
     arg_ptr->last_window_ptr = window_ptr;

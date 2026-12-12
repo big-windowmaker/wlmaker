@@ -467,7 +467,7 @@ void wlmaker_action_execute(wlmaker_server_t *server_ptr,
             workspace_ptr, true);
         if (NULL != window_ptr &&
             NULL != next_workspace_ptr) {
-            wlmtk_workspace_transfer_window(window_ptr, next_workspace_ptr);
+            wlmtk_workspace_send_window(window_ptr, next_workspace_ptr);
         }
         break;
 
@@ -479,7 +479,7 @@ void wlmaker_action_execute(wlmaker_server_t *server_ptr,
             workspace_ptr, false);
         if (NULL != window_ptr &&
             NULL != next_workspace_ptr) {
-            wlmtk_workspace_transfer_window(window_ptr, next_workspace_ptr);
+            wlmtk_workspace_send_window(window_ptr, next_workspace_ptr);
         }
         break;
 
@@ -495,7 +495,7 @@ void wlmaker_action_execute(wlmaker_server_t *server_ptr,
         if (NULL != window_ptr &&
             NULL != next_workspace_ptr &&
             workspace_ptr != next_workspace_ptr) {
-            wlmtk_workspace_transfer_window(window_ptr, next_workspace_ptr);
+            wlmtk_workspace_send_window(window_ptr, next_workspace_ptr);
         }
         break;
 

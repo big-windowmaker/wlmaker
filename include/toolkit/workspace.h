@@ -261,6 +261,18 @@ void wlmtk_workspace_transfer_window(
     wlmtk_workspace_t *to_ptr);
 
 /**
+ * Transfers the window, as @ref wlmtk_workspace_transfer_window, for a move
+ * the user asked for: To a workspace bound to another output, the window goes
+ * to the same place on that output.
+ *
+ * @param window_ptr
+ * @param to_ptr
+ */
+void wlmtk_workspace_send_window(
+    wlmtk_window_t *window_ptr,
+    wlmtk_workspace_t *to_ptr);
+
+/**
  * Sets the window's position.
  *
  * @param workspace_ptr

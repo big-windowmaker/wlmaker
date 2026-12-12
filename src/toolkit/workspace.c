@@ -727,6 +727,25 @@ void wlmtk_workspace_transfer_window(
 }
 
 /* ------------------------------------------------------------------------- */
+void wlmtk_workspace_send_window(
+    wlmtk_window_t *window_ptr,
+    wlmtk_workspace_t *to_ptr)
+{
+    struct wlr_output *from_output_ptr = wlmtk_window_get_wlr_output(
+        window_ptr);
+    wlmtk_workspace_transfer_window(window_ptr, to_ptr);
+    if (NULL == from_output_ptr || NULL == to_ptr->wlr_output_ptr ||
+        from_output_ptr == to_ptr->wlr_output_ptr) return;
+
+    struct wlr_box from, to;
+    wlr_output_layout_get_box(
+        to_ptr->wlr_output_layout_ptr, from_output_ptr, &from);
+    wlr_output_layout_get_box(
+        to_ptr->wlr_output_layout_ptr, to_ptr->wlr_output_ptr, &to);
+    wlmtk_workspace_shift_window(window_ptr, &from, &to);
+}
+
+/* ------------------------------------------------------------------------- */
 void wlmtk_workspace_set_window_position(
     wlmtk_workspace_t *workspace_ptr,
     wlmtk_window_t *window_ptr,
@@ -1860,6 +1879,7 @@ static void test_placement_pointer_output(bs_test_t *test_ptr);
 static void test_multi_output_extents(bs_test_t *test_ptr);
 static void test_multi_output_reposition(bs_test_t *test_ptr);
 static void test_output_windows(bs_test_t *test_ptr);
+static void test_send(bs_test_t *test_ptr);
 static void test_window_position(bs_test_t *test_ptr);
 static void test_reposition(bs_test_t *test_ptr);
 static void test_fullscreen_keeps_activation(bs_test_t *test_ptr);
@@ -1888,6 +1908,7 @@ static const bs_test_case_t _wlmtk_workspace_test_cases[] = {
     { 1, "multi_output_extents", test_multi_output_extents },
     { 1, "multi_output_reposition", test_multi_output_reposition },
     { 1, "output_windows", test_output_windows },
+    { 1, "send", test_send },
     { 1, "window_position", test_window_position },
     { 1, "reposition", test_reposition },
     { 1, "fullscreen_keeps_activation", test_fullscreen_keeps_activation },
@@ -2852,6 +2873,66 @@ void test_output_windows(bs_test_t *test_ptr)
         wlmtk_element_destroy(&fe_ptr[i]->element);
     }
     wlmtk_workspace_destroy(ws_ptr);
+    wlr_output_layout_remove(wlr_output_layout_ptr, &o2);
+    wlr_output_layout_remove(wlr_output_layout_ptr, &o1);
+    wlr_output_layout_destroy(wlr_output_layout_ptr);
+    wl_display_destroy(display_ptr);
+}
+
+/* ------------------------------------------------------------------------- */
+/** Sent to a workspace of another output, the window goes along. */
+void test_send(bs_test_t *test_ptr)
+{
+    struct wl_display *display_ptr = wl_display_create();
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, display_ptr);
+    struct wlr_output_layout *wlr_output_layout_ptr =
+        wlr_output_layout_create(display_ptr);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, wlr_output_layout_ptr);
+    struct wlr_output o1 = { .width = 800, .height = 600, .scale = 1 };
+    wlmtk_test_wlr_output_init(&o1);
+    wlr_output_layout_add(wlr_output_layout_ptr, &o1, -800, 0);
+    struct wlr_output o2 = { .width = 300, .height = 250, .scale = 1 };
+    wlmtk_test_wlr_output_init(&o2);
+    wlr_output_layout_add(wlr_output_layout_ptr, &o2, 0, 100);
+
+    // Bound to o1, o1 again, o2, and one spanning both.
+    wlmtk_workspace_t *ws[4];
+    for (int i = 0; i < 4; ++i) {
+        ws[i] = wlmtk_workspace_create(
+            wlr_output_layout_ptr, "t", &_wlmtk_workspace_test_tile_style);
+        BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, ws[i]);
+        wlmtk_workspace_refresh_output_layout(ws[i]);
+    }
+    wlmtk_workspace_set_wlr_output(ws[0], &o1);
+    wlmtk_workspace_set_wlr_output(ws[1], &o1);
+    wlmtk_workspace_set_wlr_output(ws[2], &o2);
+
+    wlmtk_fake_element_t *fe_ptr = wlmtk_fake_element_create();
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, fe_ptr);
+    wlmtk_fake_element_set_dimensions(fe_ptr, 40, 30);
+    wlmtk_window_t *w = wlmtk_test_window_create(&fe_ptr->element);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, w);
+    wlmtk_workspace_map_window(ws[0], w);
+    wlmtk_workspace_set_window_position(ws[0], w, -790, 20);
+
+    // Same output, and a spanning workspace: It stays where it is.
+    wlmtk_workspace_send_window(w, ws[1]);
+    WLMTK_TEST_VERIFY_WLRBOX_EQ(
+        test_ptr, -790, 20, 40, 30, wlmtk_window_get_bounding_box(w));
+    wlmtk_workspace_send_window(w, ws[3]);
+    WLMTK_TEST_VERIFY_WLRBOX_EQ(
+        test_ptr, -790, 20, 40, 30, wlmtk_window_get_bounding_box(w));
+
+    // Another output: The same place there.
+    wlmtk_workspace_send_window(w, ws[2]);
+    BS_TEST_VERIFY_EQ(test_ptr, ws[2], wlmtk_window_get_workspace(w));
+    WLMTK_TEST_VERIFY_WLRBOX_EQ(
+        test_ptr, 10, 120, 40, 30, wlmtk_window_get_bounding_box(w));
+
+    wlmtk_workspace_unmap_window(ws[2], w);
+    wlmtk_window_destroy(w);
+    wlmtk_element_destroy(&fe_ptr->element);
+    for (int i = 0; i < 4; ++i) wlmtk_workspace_destroy(ws[i]);
     wlr_output_layout_remove(wlr_output_layout_ptr, &o2);
     wlr_output_layout_remove(wlr_output_layout_ptr, &o1);
     wlr_output_layout_destroy(wlr_output_layout_ptr);

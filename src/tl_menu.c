@@ -449,7 +449,7 @@ void _item_handle_triggered(
     wlmaker_tl_menu_ws_item_t *ws_item_ptr = BS_CONTAINER_OF(
         listener_ptr, wlmaker_tl_menu_ws_item_t, triggered_listener);
 
-    wlmtk_workspace_transfer_window(
+    wlmtk_workspace_send_window(
         ws_item_ptr->window_ptr,
         ws_item_ptr->workspace_ptr);
 }
