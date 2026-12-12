@@ -2175,19 +2175,28 @@ static bool _scroll_cmd(wlmaker_zones_t *zones_ptr, const char *op, const char *
     }
 }
 
-/** Applies the rules to the windows of the current workspace. */
-static void _rules_run(wlmaker_zones_t *zones_ptr)
+/** Applies the rules to the windows of the workspace that had none yet. */
+static void _rules_run_workspace(bs_dllist_node_t *dlnode_ptr, void *ud_ptr)
 {
-    wlmtk_workspace_t *ws_ptr = wlmtk_desktop_get_current_workspace(
-        zones_ptr->server_ptr->desktop_ptr);
-    if (NULL == ws_ptr || !zones_ptr->cfg.rules_enabled ||
-        0 >= zones_ptr->cfg.nrules) return;
-    bs_dllist_node_t *d = wlmtk_workspace_get_windows_dllist(ws_ptr)->head_ptr;
+    wlmaker_zones_t *zones_ptr = ud_ptr;
+    bs_dllist_node_t *d = wlmtk_workspace_get_windows_dllist(
+        wlmtk_workspace_from_dlnode(dlnode_ptr))->head_ptr;
     while (NULL != d) {
         zones_window_t *w = _win(zones_ptr, wlmtk_window_from_dlnode(d), true);
         d = d->next_ptr;
         if (NULL != w && !w->rule_done) _apply_rules(zones_ptr, w);
     }
+}
+
+/**
+ * Applies the rules to the windows of every workspace. The scrolling arranges
+ * them all, after the rules: A rule can move a window to another workspace.
+ */
+static void _rules_run(wlmaker_zones_t *zones_ptr)
+{
+    if (!zones_ptr->cfg.rules_enabled || 0 >= zones_ptr->cfg.nrules) return;
+    wlmtk_desktop_for_each_workspace(
+        zones_ptr->server_ptr->desktop_ptr, _rules_run_workspace, zones_ptr);
 }
 
 /** Implements @ref wlmaker_scroll_owner_t::prepare. */
@@ -4373,11 +4382,13 @@ void wlmaker_zones_reload(wlmaker_zones_t *zones_ptr)
 
 static void _wlmaker_zones_test_json_str(bs_test_t *test_ptr);
 static void _wlmaker_zones_test_rule_monitor(bs_test_t *test_ptr);
+static void _wlmaker_zones_test_rules_shown(bs_test_t *test_ptr);
 
 /** Unit test cases. */
 static const bs_test_case_t _wlmaker_zones_test_cases[] = {
     { true, "json_str", _wlmaker_zones_test_json_str },
     { true, "rule_monitor", _wlmaker_zones_test_rule_monitor },
+    { true, "rules_shown", _wlmaker_zones_test_rules_shown },
     BS_TEST_CASE_SENTINEL()
 };
 
@@ -4522,6 +4533,31 @@ void _wlmaker_zones_test_rule_monitor(bs_test_t *test_ptr)
     wlmtk_workspace_unmap_window(wlmtk_window_get_workspace(w), w);
     wlmtk_window_destroy(w);
     wlmtk_element_destroy(&fe_ptr->element);
+    _zones_test_destroy(t);
+}
+
+/* ------------------------------------------------------------------------- */
+/** The rules apply on the other monitor, before the scrolling takes it. */
+void _wlmaker_zones_test_rules_shown(bs_test_t *test_ptr)
+{
+    _zones_test_t *t = _zones_test_create();
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, t);
+    t->rule.action = WZ_RULE_IGNORE;
+
+    wlmtk_window_t *w = wlmtk_test_window_create(NULL);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, w);
+    BS_TEST_VERIFY_TRUE(test_ptr, wlmtk_window_set_app_id(w, "probe", NULL));
+    wlmtk_workspace_map_window(t->workspaces[1], w);
+    BS_TEST_VERIFY_EQ(
+        test_ptr, t->workspaces[0],
+        wlmtk_desktop_get_current_workspace(t->server.desktop_ptr));
+
+    _rules_run(&t->zones);
+    BS_TEST_VERIFY_TRUE(test_ptr, _win(&t->zones, w, true)->rule_ignore);
+    BS_TEST_VERIFY_FALSE(test_ptr, _scroll_accepts(&t->zones, w));
+
+    wlmtk_workspace_unmap_window(t->workspaces[1], w);
+    wlmtk_window_destroy(w);
     _zones_test_destroy(t);
 }
 
