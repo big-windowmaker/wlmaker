@@ -1658,13 +1658,19 @@ void test_output_focus(bs_test_t *test_ptr)
     BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, w2);
     wlmtk_workspace_map_window(ws[1], w1);
     wlmtk_workspace_map_window(ws[1], w2);
-    wlmtk_desktop_switch_to_workspace(d, ws[0]);
+    BS_TEST_VERIFY_EQ(test_ptr, ws[0], wlmtk_desktop_get_current_workspace(d));
     BS_TEST_VERIFY_FALSE(test_ptr, wlmtk_window_is_activated(w2));
 
     // Closing the window last used there: The focus stays on ws[0].
     wlmtk_workspace_unmap_window(ws[1], w2);
     BS_TEST_VERIFY_EQ(test_ptr, ws[0], wlmtk_desktop_get_current_workspace(d));
     BS_TEST_VERIFY_FALSE(test_ptr, wlmtk_window_is_activated(w1));
+
+    // Activating a window there, as a click does, takes the focus there.
+    wlmtk_workspace_activate_window(ws[1], w1);
+    BS_TEST_VERIFY_EQ(test_ptr, ws[1], wlmtk_desktop_get_current_workspace(d));
+    BS_TEST_VERIFY_TRUE(test_ptr, wlmtk_window_is_activated(w1));
+    wlmtk_desktop_switch_to_workspace(d, ws[0]);
 
     // Switching while locked enables (and activates) nothing; the unlock does.
     wlmtk_container_t lock;

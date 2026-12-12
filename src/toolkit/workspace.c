@@ -659,7 +659,7 @@ void wlmtk_workspace_map_window_with_hint(
     bs_dllist_push_front(&workspace_ptr->windows,
                          wlmtk_dlnode_from_window(window_ptr));
     wlmtk_window_set_workspace(window_ptr, workspace_ptr);
-    wlmtk_workspace_activate_window(workspace_ptr, window_ptr);
+    _wlmtk_workspace_reactivate(workspace_ptr, window_ptr);
 
     if (NULL != workspace_ptr->desktop_ptr) {
         wl_signal_emit(
@@ -1112,8 +1112,8 @@ void _wlmtk_workspace_refocus_moved_window(
  *
  * @ref wlmtk_workspace_activate_window switches to a disabled workspace that
  * is shown on another output: right for the user's click, wrong for a window
- * closed, moved or made fullscreen there. A disabled workspace only notes
- * `window_ptr`, for when it is enabled.
+ * mapped, closed, moved or made fullscreen there. A disabled workspace only
+ * notes `window_ptr`, for when it is enabled.
  *
  * @param workspace_ptr
  * @param window_ptr          May be NULL.
