@@ -26,6 +26,7 @@
 #ifndef __ZONES_H__
 #define __ZONES_H__
 
+#include <libbase/libbase.h>
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -69,6 +70,9 @@ void wlmaker_zones_command(wlmaker_zones_t *zones_ptr,
                            const char *cmd_ptr,
                            char *out_ptr,
                            size_t out_len);
+
+/** Unit test cases. Built with wmake-zones only. */
+extern const bs_test_set_t wlmaker_zones_test_set;
 
 #ifdef __cplusplus
 }  // extern "C"

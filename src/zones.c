@@ -3181,17 +3181,63 @@ typedef struct {
     bool                      more;
 } _json_t;
 
-/** Appends a string, quoted. */
+/**
+ * @return The length of the UTF-8 character at `s`, or 0 if it is not one
+ * (overlong, a surrogate, past U+10FFFF, cut short) or the end.
+ */
+static size_t _utf8_char(const char *s)
+{
+    const unsigned char *u = (const unsigned char*)s;
+    size_t n;
+    uint32_t cp;
+    if (0 == u[0]) return 0;
+    if (0x80 > u[0]) return 1;
+    if (0xc2 <= u[0] && 0xdf >= u[0]) {
+        n = 2;
+        cp = u[0] & 0x1f;
+    } else if (0xe0 <= u[0] && 0xef >= u[0]) {
+        n = 3;
+        cp = u[0] & 0x0f;
+    } else if (0xf0 <= u[0] && 0xf4 >= u[0]) {
+        n = 4;
+        cp = u[0] & 0x07;
+    } else {
+        return 0;
+    }
+    for (size_t i = 1; i < n; ++i) {
+        if (0x80 != (u[i] & 0xc0)) return 0;
+        cp = cp << 6 | (u[i] & 0x3f);
+    }
+    if ((3 == n && (0x800 > cp || (0xd800 <= cp && 0xdfff >= cp))) ||
+        (4 == n && (0x10000 > cp || 0x10ffff < cp))) return 0;
+    return n;
+}
+
+/**
+ * Appends a string, quoted. A byte that is not UTF-8 (a Latin-1 title of an
+ * X11 window) becomes U+FFFD, so the reply stays JSON.
+ */
 static void _json_str(_json_t *j, const char *str_ptr)
 {
     _out(j->out_ptr, j->out_len, "\"");
-    for (const char *c = NULL != str_ptr ? str_ptr : ""; '\0' != *c; ++c) {
-        if ('"' == *c || '\\' == *c) {
-            _out(j->out_ptr, j->out_len, "\\%c", *c);
+    const char *c = NULL != str_ptr ? str_ptr : "";
+    while ('\0' != *c) {
+        size_t run = 0, n;
+        while ('"' != c[run] && '\\' != c[run] &&
+               0x20 <= (unsigned char)c[run] &&
+               0 != (n = _utf8_char(c + run))) {
+            run += n;
+        }
+        if (0 < run) {
+            _out(j->out_ptr, j->out_len, "%.*s", (int)run, c);
+            c += run;
+        } else if ('"' == *c || '\\' == *c) {
+            _out(j->out_ptr, j->out_len, "\\%c", *c++);
         } else if (0x20 > (unsigned char)*c) {
-            _out(j->out_ptr, j->out_len, "\\u%04x", (unsigned char)*c);
+            _out(j->out_ptr, j->out_len, "\\u%04x", (unsigned char)*c++);
         } else {
-            _out(j->out_ptr, j->out_len, "%c", *c);
+            _out(j->out_ptr, j->out_len, "\\ufffd");
+            ++c;
         }
     }
     _out(j->out_ptr, j->out_len, "\"");
@@ -4316,6 +4362,41 @@ void wlmaker_zones_reload(wlmaker_zones_t *zones_ptr)
         _wlmaker_zones_apply_drag_modifier(zones_ptr, zones_ptr->windows[i].window_ptr);
     }
     _wlmaker_zones_tile_mark(zones_ptr);
+}
+
+/* == Unit tests =========================================================== */
+
+static void _wlmaker_zones_test_json_str(bs_test_t *test_ptr);
+
+/** Unit test cases. */
+static const bs_test_case_t _wlmaker_zones_test_cases[] = {
+    { true, "json_str", _wlmaker_zones_test_json_str },
+    BS_TEST_CASE_SENTINEL()
+};
+
+const bs_test_set_t wlmaker_zones_test_set = BS_TEST_SET(
+    true, "zones", _wlmaker_zones_test_cases);
+
+/* ------------------------------------------------------------------------- */
+/** Strings in the JSON replies: Escaped, and UTF-8 even from other bytes. */
+void _wlmaker_zones_test_json_str(bs_test_t *test_ptr)
+{
+    static const struct { const char *in_ptr; const char *out_ptr; } t[] = {
+        { NULL, "\"\"" },
+        { "a\"b\\c\n", "\"a\\\"b\\\\c\\u000a\"" },
+        { "Ação ✓ 𝄞", "\"Ação ✓ 𝄞\"" },
+        // Latin-1 "Ação", a cut sequence, an overlong "/", a surrogate.
+        { "A\xe7\xe3o", "\"A\\ufffd\\ufffdo\"" },
+        { "x\xe2\x9c", "\"x\\ufffd\\ufffd\"" },
+        { "\xc0\xaf", "\"\\ufffd\\ufffd\"" },
+        { "\xed\xa0\x80", "\"\\ufffd\\ufffd\\ufffd\"" },
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); ++i) {
+        char out[64] = "";
+        _json_t j = { .out_ptr = out, .out_len = sizeof(out) };
+        _json_str(&j, t[i].in_ptr);
+        BS_TEST_VERIFY_STREQ(test_ptr, t[i].out_ptr, out);
+    }
 }
 
 #endif  // WLMAKER_HAVE_ZONES

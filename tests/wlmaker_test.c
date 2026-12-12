@@ -57,6 +57,7 @@
 #include "workspace_manager.h"
 #include "xdg_decoration.h"
 #include "xdg_toplevel.h"
+#include "zones.h"
 #if defined(WLMAKER_HAVE_XWAYLAND)
 #include "xwl_surface.h"
 #endif  // defined(WLMAKER_HAVE_XWAYLAND)
@@ -116,6 +117,9 @@ int main(int argc, const char **argv)
 #if defined(WLMAKER_HAVE_XWAYLAND)
         &wlmaker_xwl_surface_test_set,
 #endif  // defined(WLMAKER_HAVE_XWAYLAND)
+#if defined(WLMAKER_HAVE_ZONES)
+        &wlmaker_zones_test_set,
+#endif  // defined(WLMAKER_HAVE_ZONES)
         NULL
     };
     return bs_test_sets(sets, argc, argv, &params);
