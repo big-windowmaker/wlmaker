@@ -280,6 +280,16 @@ void _wlmaker_lock_mgr_handle_new_lock(
         return;
     }
 
+    // An open right-click menu sees a press outside of it only through its
+    // pointer grab, which the lock cancels: It would stay open past unlock.
+    wlmaker_context_menu_cancel(lock_mgr_ptr->server_ptr, NULL);
+    wlmaker_root_menu_t *root_menu_ptr = lock_mgr_ptr->server_ptr->root_menu_ptr;
+    if (NULL != root_menu_ptr &&
+        WLMTK_MENU_MODE_RIGHTCLICK == wlmtk_menu_get_mode(
+            wlmaker_root_menu_menu(root_menu_ptr))) {
+        wlmtk_menu_set_open(wlmaker_root_menu_menu(root_menu_ptr), false);
+    }
+
     bs_log(BS_INFO, "Lock manager %p: New lock %p", lock_mgr_ptr, lock_ptr);
 }
 /* ------------------------------------------------------------------------- */
