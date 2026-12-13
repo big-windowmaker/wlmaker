@@ -138,8 +138,6 @@ typedef struct {
     wlmaker_server_t          *server_ptr;
     /** The menu this generator is going to populate. */
     wlmtk_menu_t              *menu_ptr;
-    /** Menu style reference. */
-    wlmtk_menu_style_ref_t    *style_ref_ptr;
     /** Dynamic buffer to hold stdout while the process is running. */
     bs_dynbuf_t               *stdout_dynbuf_ptr;
     /** Listener for @ref wlmtk_menu_events_t::destroy. */
@@ -205,7 +203,6 @@ static bool _wlmaker_root_menu_populate_menu_items_from_generator(
     wlmtk_menu_t *menu_ptr,
     const char *command_ptr,
     bool on_open,
-    wlmtk_menu_style_ref_t *menu_style_ref_ptr,
     wlmaker_server_t *server_ptr);
 
 static bool _wlmaker_root_menu_generator_start(
@@ -1078,7 +1075,6 @@ bool _wlmaker_root_menu_init_menu_from_array(
                 menu_ptr,
                 bspl_array_string_value_at(array_ptr, 2),
                 false,
-                menu_style_ref_ptr,
                 server_ptr);
 
         } else if (0 == strcmp(
@@ -1089,7 +1085,6 @@ bool _wlmaker_root_menu_init_menu_from_array(
                 menu_ptr,
                 bspl_array_string_value_at(array_ptr, 2),
                 true,
-                menu_style_ref_ptr,
                 server_ptr);
         }
         bs_log(BS_ERROR, "Unknown menu definition \"%s\"",
@@ -1219,7 +1214,6 @@ bool _wlmaker_root_menu_populate_menu_items_from_file(
  * @param menu_ptr
  * @param command_ptr
  * @param on_open             Runs the command again each time the menu opens.
- * @param menu_style_ref_ptr
  * @param server_ptr
  *
  * @return true on success
@@ -1228,7 +1222,6 @@ bool _wlmaker_root_menu_populate_menu_items_from_generator(
     wlmtk_menu_t *menu_ptr,
     const char *command_ptr,
     bool on_open,
-    wlmtk_menu_style_ref_t *menu_style_ref_ptr,
     wlmaker_server_t *server_ptr)
 {
     wlmaker_root_menu_generator_t *generator_ptr = logged_calloc(
@@ -1236,7 +1229,6 @@ bool _wlmaker_root_menu_populate_menu_items_from_generator(
     if (NULL == generator_ptr) return false;
     generator_ptr->server_ptr = server_ptr;
     generator_ptr->menu_ptr = menu_ptr;
-    generator_ptr->style_ref_ptr = menu_style_ref_ptr;
     generator_ptr->fixed_items = wlmtk_menu_items_size(menu_ptr);
 
     generator_ptr->stdout_dynbuf_ptr = bs_dynbuf_create(1024, INT32_MAX);
@@ -1371,6 +1363,10 @@ void _wlmaker_root_menu_generator_handle_terminated(
 {
     wlmaker_root_menu_generator_t *generator_ptr = userdata_ptr;
     wlmtk_menu_item_t *menu_item_ptr = NULL;
+    // The menu's current style: a theme reload while the menu stayed open
+    // restyled the menu and released the style it was created with.
+    wlmtk_menu_style_ref_t *style_ref_ptr = wlmtk_menu_get_style_ref(
+        generator_ptr->menu_ptr);
 
     // Run again on open: the new contents replace the last ones.
     while (wlmtk_menu_items_size(generator_ptr->menu_ptr) >
@@ -1385,13 +1381,13 @@ void _wlmaker_root_menu_generator_handle_terminated(
     if (0 != state) {
         if (INT_MIN != state) {
             menu_item_ptr = _wlmaker_root_menu_create_disabled_item(
-                generator_ptr->style_ref_ptr,
+                style_ref_ptr,
                 wlmaker_i18n("Failed, exit code %d"), state);
             bs_log(BS_ERROR, "Subprocess %p failed, exit code %d",
                    subprocess_handle_ptr, state);
         } else {
             menu_item_ptr = _wlmaker_root_menu_create_disabled_item(
-                generator_ptr->style_ref_ptr,
+                style_ref_ptr,
                 wlmaker_i18n("Failed, signal %d"), code);
             bs_log(BS_ERROR, "Subprocess %p failed, signal %d",
                    subprocess_handle_ptr, code);
@@ -1405,7 +1401,7 @@ void _wlmaker_root_menu_generator_handle_terminated(
         if (NULL == object_ptr ||
             BSPL_ARRAY != bspl_object_type(object_ptr)) {
             menu_item_ptr = _wlmaker_root_menu_create_disabled_item(
-                generator_ptr->style_ref_ptr,
+                style_ref_ptr,
                 wlmaker_i18n("Failed to parse Plist ARRAY from \"%.*s\""),
                 (int)(generator_ptr->stdout_dynbuf_ptr->length),
                 (char*)(generator_ptr->stdout_dynbuf_ptr->data_ptr));
@@ -1418,10 +1414,10 @@ void _wlmaker_root_menu_generator_handle_terminated(
             if (!_wlmaker_root_menu_populate_menu_items_from_array(
                     generator_ptr->menu_ptr,
                     bspl_array_from_object(object_ptr),
-                    generator_ptr->style_ref_ptr,
+                    style_ref_ptr,
                     generator_ptr->server_ptr)) {
                 menu_item_ptr = _wlmaker_root_menu_create_disabled_item(
-                    generator_ptr->style_ref_ptr,
+                    style_ref_ptr,
                     wlmaker_i18n(
                         "Failed to populate menu from Plist ARRAY \"%.*s\""),
                     (int)(generator_ptr->stdout_dynbuf_ptr->length),
@@ -1671,6 +1667,39 @@ void test_generated_menu(bs_test_t *test_ptr)
     const char *tmpdir_ptr = getenv("TMPDIR");
     snprintf(counter, sizeof(counter), "%s/wlmaker-menu-on-open-%d",
              NULL != tmpdir_ptr ? tmpdir_ptr : "/tmp", (int)getpid());
+    unlink(counter);
+
+    // A theme reload restyles an open menu and releases the style it was
+    // created with: the items generated next take the menu's new style.
+    struct wlmtk_menu_style *old_style_ptr = wlmtk_menu_style_create();
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, old_style_ptr);
+    old_style_ptr->item.height = 10;
+    struct wlmtk_menu_style *new_style_ptr = wlmtk_menu_style_create();
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, new_style_ptr);
+    new_style_ptr->item.height = 23;
+    root_menu_ptr = wlmaker_root_menu_create(
+        &server,
+        bs_test_data_path(test_ptr, "menu-generate-on-open.plist"),
+        wsr,
+        wlmtk_menu_style_to_ref(old_style_ptr));
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, root_menu_ptr);
+    menu_ptr = wlmaker_root_menu_menu(root_menu_ptr);
+    _wlmaker_root_menu_test_wl_display_ptr = server.wl_display_ptr;
+    wl_display_run(server.wl_display_ptr);
+    wlmtk_menu_set_style(menu_ptr, wlmtk_menu_style_to_ref(new_style_ptr));
+    wlmtk_menu_style_ref_release(wlmtk_menu_style_to_ref(old_style_ptr));
+    wlmtk_menu_set_open(menu_ptr, false);
+    wlmtk_menu_set_open(menu_ptr, true);
+    _wlmaker_root_menu_test_wl_display_ptr = server.wl_display_ptr;
+    wl_display_run(server.wl_display_ptr);
+    wlmtk_menu_item_t *generated_ptr = wlmtk_menu_item_at(menu_ptr, 1);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, generated_ptr);
+    BS_TEST_VERIFY_EQ(
+        test_ptr, 23,
+        wlmtk_element_get_dimensions_box(
+            wlmtk_menu_item_element(generated_ptr)).height);
+    wlmaker_root_menu_destroy(root_menu_ptr);
+    wlmtk_menu_style_ref_release(wlmtk_menu_style_to_ref(new_style_ptr));
     unlink(counter);
 
     // Exercise & verify that a menu can be generated from output of the

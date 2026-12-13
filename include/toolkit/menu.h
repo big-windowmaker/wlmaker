@@ -143,6 +143,9 @@ bool wlmtk_menu_set_style(
     wlmtk_menu_t *menu_ptr,
     wlmtk_menu_style_ref_t *style_ref_ptr);
 
+/** @return the menu's current style. The menu holds the reference. */
+wlmtk_menu_style_ref_t *wlmtk_menu_get_style_ref(wlmtk_menu_t *menu_ptr);
+
 /**
  * Opens the menu: Makes it visible or invisible, and resets state
  * if needed.

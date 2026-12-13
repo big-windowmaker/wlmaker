@@ -284,6 +284,12 @@ bool wlmtk_menu_set_style(
 }
 
 /* ------------------------------------------------------------------------- */
+wlmtk_menu_style_ref_t *wlmtk_menu_get_style_ref(wlmtk_menu_t *menu_ptr)
+{
+    return menu_ptr->style_ref_ptr;
+}
+
+/* ------------------------------------------------------------------------- */
 void wlmtk_menu_set_open(wlmtk_menu_t *menu_ptr, bool opened)
 {
     // Items of a closed menu hold no buffers; drawn when (re)opened. Also
