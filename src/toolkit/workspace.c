@@ -1279,7 +1279,8 @@ bool _wlmtk_workspace_window_element_pointer_accepts_motion(
 
 /* ------------------------------------------------------------------------- */
 /**
- * Grab cancelled: Reset motion or resize operation.
+ * Grab cancelled: Reset motion or resize operation, and cancel the grab of
+ * the window holding it (eg. an open right-click menu).
  *
  * @param element_ptr
  */
@@ -1289,6 +1290,8 @@ void _wlmtk_workspace_window_element_pointer_grab_cancel(
     wlmtk_workspace_t *workspace_ptr = BS_CONTAINER_OF(
         element_ptr, wlmtk_workspace_t, window_container.super_element);
     wlmtk_fsm_event(&workspace_ptr->fsm, PFSME_RESET, NULL);
+    workspace_ptr->orig_window_super_element_vmt.pointer_grab_cancel(
+        element_ptr);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1869,6 +1872,7 @@ static void test_map_unmap(bs_test_t *test_ptr);
 static void test_transfer(bs_test_t *test_ptr);
 static void test_move(bs_test_t *test_ptr);
 static void test_unmap_during_move(bs_test_t *test_ptr);
+static void test_grab_cancel(bs_test_t *test_ptr);
 static void test_resize(bs_test_t *test_ptr);
 static void test_enable(bs_test_t *test_ptr);
 static void test_activate(bs_test_t *test_ptr);
@@ -1898,6 +1902,7 @@ static const bs_test_case_t _wlmtk_workspace_test_cases[] = {
     { 1, "transfer", test_transfer },
     { 1, "move", test_move },
     { 1, "unmap_during_move", test_unmap_during_move },
+    { 1, "grab_cancel", test_grab_cancel },
     { 1, "resize", test_resize },
     { 1, "enable", test_enable } ,
     { 1, "activate", test_activate },
@@ -2292,6 +2297,42 @@ void test_unmap_during_move(bs_test_t *test_ptr)
     BS_TEST_VERIFY_EQ(test_ptr, 1, wlmtk_window_element(w)->x);
     BS_TEST_VERIFY_EQ(test_ptr, 2, wlmtk_window_element(w)->y);
 
+    wlmtk_window_destroy(w);
+    wlmtk_element_destroy(&fe_ptr->element);
+    wlmtk_workspace_destroy(ws_ptr);
+    wl_display_destroy(display_ptr);
+}
+
+/* ------------------------------------------------------------------------- */
+/** Cancelling the workspace's grab reaches the element of a window holding it. */
+void test_grab_cancel(bs_test_t *test_ptr)
+{
+    struct wl_display *display_ptr = wl_display_create();
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, display_ptr);
+    struct wlr_output_layout *wlr_output_layout_ptr =
+        wlr_output_layout_create(display_ptr);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, wlr_output_layout_ptr);
+    struct wlr_output output = { .width = 1024, .height = 768, .scale = 1 };
+    wlmtk_test_wlr_output_init(&output);
+    wlr_output_layout_add(wlr_output_layout_ptr, &output, 0, 0);
+
+    wlmtk_workspace_t *ws_ptr = wlmtk_workspace_create(
+        wlr_output_layout_ptr, "t", &_wlmtk_workspace_test_tile_style);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, ws_ptr);
+    wlmtk_fake_element_t *fe_ptr = wlmtk_fake_element_create();
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, fe_ptr);
+    wlmtk_fake_element_set_dimensions(fe_ptr, 40, 20);
+    wlmtk_window_t *w = wlmtk_test_window_create(&fe_ptr->element);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, w);
+    wlmtk_workspace_map_window(ws_ptr, w);
+
+    wlmtk_container_pointer_grab(
+        fe_ptr->element.parent_container_ptr, &fe_ptr->element);
+    wlmtk_element_pointer_grab_cancel(wlmtk_workspace_window_element(ws_ptr));
+    BS_TEST_VERIFY_TRUE(test_ptr, fe_ptr->pointer_grab_cancel_called);
+    BS_TEST_VERIFY_EQ(test_ptr, NULL, ws_ptr->window_container.pointer_grab_element_ptr);
+
+    wlmtk_workspace_unmap_window(ws_ptr, w);
     wlmtk_window_destroy(w);
     wlmtk_element_destroy(&fe_ptr->element);
     wlmtk_workspace_destroy(ws_ptr);

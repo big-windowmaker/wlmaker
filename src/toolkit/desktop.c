@@ -111,6 +111,9 @@ static void _wlmtk_desktop_destroy_workspace(
     bs_dllist_node_t *dlnode_ptr,
     void *ud_ptr);
 
+static bool _wlmtk_desktop_element_pointer_accepts_motion(
+    wlmtk_element_t *element_ptr,
+    wlmtk_pointer_motion_event_t *motion_event_ptr);
 static bool _wlmtk_desktop_element_pointer_button(
     wlmtk_element_t *element_ptr,
     const wlmtk_button_event_t *button_event_ptr);
@@ -135,6 +138,7 @@ static bool _wlmtk_desktop_workspace_set_style(
 /** Virtual method table for the container's super class: Element. */
 static const wlmtk_element_vmt_t _wlmtk_desktop_element_vmt = {
     .layout = _wlmtk_desktop_element_layout,
+    .pointer_accepts_motion = _wlmtk_desktop_element_pointer_accepts_motion,
     .pointer_button = _wlmtk_desktop_element_pointer_button,
     .pointer_axis = _wlmtk_desktop_element_pointer_axis,
     .keyboard_event = _wlmtk_desktop_element_keyboard_event,
@@ -626,6 +630,9 @@ bool wlmtk_desktop_lock(
     }
     desktop_ptr->lock_element_ptr = element_ptr;
 
+    // A grab held through the desktop (an open menu, a move) would keep
+    // routing the pointer to its element, below the lock.
+    wlmtk_element_pointer_grab_cancel(&desktop_ptr->container.super_element);
     wlmtk_workspace_enable(desktop_ptr->current_workspace_ptr, false);
 
     wlmtk_rectangle_set_size(
@@ -957,6 +964,36 @@ void _wlmtk_desktop_destroy_workspace(bs_dllist_node_t *dlnode_ptr, void *ud_ptr
 
 /* ------------------------------------------------------------------------- */
 /**
+ * Implements @ref wlmtk_element_vmt_t::pointer_accepts_motion.
+ *
+ * When locked, a grab taken through the desktop since the lock (eg. an X11
+ * menu that waited for the buttons to be released) is cancelled: The pointer
+ * stays with the lock. The lock's own grab (a press on a lock surface) stays.
+ *
+ * @param element_ptr
+ * @param motion_event_ptr
+ *
+ * @return Whether an element accepts the motion.
+ */
+bool _wlmtk_desktop_element_pointer_accepts_motion(
+    wlmtk_element_t *element_ptr,
+    wlmtk_pointer_motion_event_t *motion_event_ptr)
+{
+    wlmtk_desktop_t *desktop_ptr = BS_CONTAINER_OF(
+        element_ptr, wlmtk_desktop_t, container.super_element);
+
+    wlmtk_element_t *grab_ptr = desktop_ptr->container.pointer_grab_element_ptr;
+    if (desktop_ptr->locked &&
+        NULL != grab_ptr &&
+        desktop_ptr->lock_element_ptr != grab_ptr) {
+        wlmtk_element_pointer_grab_cancel(element_ptr);
+    }
+    return desktop_ptr->orig_super_element_vmt.pointer_accepts_motion(
+        element_ptr, motion_event_ptr);
+}
+
+/* ------------------------------------------------------------------------- */
+/**
  * Implements @ref wlmtk_element_vmt_t::pointer_button. Handle button events.
  *
  * When locked, the desktop container will forward the events strictly only to
@@ -1154,6 +1191,7 @@ static void test_output_focus(bs_test_t *test_ptr);
 static void test_layout(bs_test_t *test_ptr);
 static void test_layout_across_layers(bs_test_t *test_ptr);
 static void test_focus_follows_pointer(bs_test_t *test_ptr);
+static void test_lock_cancels_pointer_grab(bs_test_t *test_ptr);
 
 /** Test cases */
 static const bs_test_case_t _wlmtk_desktop_test_cases[] = {
@@ -1166,6 +1204,7 @@ static const bs_test_case_t _wlmtk_desktop_test_cases[] = {
     { 1, "layout", test_layout },
     { 1, "layout_across_layers", test_layout_across_layers },
     { 1, "focus_follows_pointer", test_focus_follows_pointer },
+    { 1, "lock_cancels_pointer_grab", test_lock_cancels_pointer_grab },
     BS_TEST_CASE_SENTINEL()
 };
 
@@ -1883,6 +1922,62 @@ void test_layout_across_layers(bs_test_t *test_ptr)
     wlmtk_fake_panel_destroy(row_ptr);
     wlr_output_layout_remove(c->wlr_output_layout_ptr, &o);
     wlmtk_desktop_destroy(desktop_ptr);
+}
+
+/* ------------------------------------------------------------------------- */
+/** A grab held when the desktop locks, or taken since, yields to the lock. */
+void test_lock_cancels_pointer_grab(bs_test_t *test_ptr)
+{
+    struct _wlmtk_desktop_test_context *c = bs_test_context(test_ptr);
+    wlmtk_desktop_t *d = wlmtk_desktop_create(
+        c->wlr_scene_ptr, &c->style, c->wlr_output_layout_ptr);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, d);
+    static const struct wlmtk_tile_style tstyle = {};
+    wlmtk_workspace_t *ws_ptr = wlmtk_workspace_create(
+        c->wlr_output_layout_ptr, "w", &tstyle);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, ws_ptr);
+    wlmtk_desktop_add_workspace(d, ws_ptr);
+
+    wlmtk_fake_element_t *menu_ptr = wlmtk_fake_element_create();
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, menu_ptr);
+    wlmtk_container_add_element(&d->container, &menu_ptr->element);
+    wlmtk_container_pointer_grab(&d->container, &menu_ptr->element);
+
+    wlmtk_fake_element_t *lock_ptr = wlmtk_fake_element_create();
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, lock_ptr);
+    wlmtk_fake_element_set_dimensions(lock_ptr, 100, 100);
+    wlmtk_element_set_visible(&lock_ptr->element, true);
+    BS_TEST_VERIFY_TRUE(test_ptr, wlmtk_desktop_lock(d, &lock_ptr->element));
+    BS_TEST_VERIFY_TRUE(test_ptr, menu_ptr->pointer_grab_cancel_called);
+
+    wlmtk_pointer_motion_event_t mev = { .x = 10, .y = 10 };
+    wlmtk_element_pointer_motion(wlmtk_desktop_element(d), &mev);
+    BS_TEST_VERIFY_TRUE(test_ptr, lock_ptr->pointer_accepts_motion_called);
+
+    // A grab taken while locked (an X11 menu waiting for the release) yields
+    // to the lock at the next motion.
+    wlmtk_container_pointer_grab(&d->container, &menu_ptr->element);
+    menu_ptr->pointer_grab_cancel_called = false;
+    lock_ptr->pointer_accepts_motion_called = false;
+    mev.x = 20;
+    wlmtk_element_pointer_motion(wlmtk_desktop_element(d), &mev);
+    BS_TEST_VERIFY_TRUE(test_ptr, menu_ptr->pointer_grab_cancel_called);
+    BS_TEST_VERIFY_TRUE(test_ptr, lock_ptr->pointer_accepts_motion_called);
+
+    // The lock's own grab, from a press on a lock surface, survives a motion.
+    wlmtk_container_pointer_grab(&d->container, &lock_ptr->element);
+    lock_ptr->pointer_grab_cancel_called = false;
+    mev.x = 30;
+    wlmtk_element_pointer_motion(wlmtk_desktop_element(d), &mev);
+    BS_TEST_VERIFY_FALSE(test_ptr, lock_ptr->pointer_grab_cancel_called);
+    BS_TEST_VERIFY_EQ(test_ptr, &lock_ptr->element,
+                      d->container.pointer_grab_element_ptr);
+
+    BS_TEST_VERIFY_TRUE(test_ptr, wlmtk_desktop_unlock(d, &lock_ptr->element));
+    wlmtk_element_destroy(&lock_ptr->element);
+    wlmtk_container_remove_element(&d->container, &menu_ptr->element);
+    wlmtk_element_destroy(&menu_ptr->element);
+    wlmtk_desktop_destroy(d);
 }
 
 /* == End of desktop.c ====================================================== */
