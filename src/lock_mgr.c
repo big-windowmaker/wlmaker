@@ -96,6 +96,8 @@ struct _wlmaker_lock_t {
     wlmtk_container_t         container;
     /** Whether this lock has locked the desktop. */
     bool                      locked;
+    /** The server, for its menus. NULL in tests. */
+    wlmaker_server_t          *server_ptr;
 
     /** Listener for the `new_surface` signal of `wlr_session_lock_v1`. */
     struct wl_listener        new_surface_listener;
@@ -280,6 +282,8 @@ void _wlmaker_lock_mgr_handle_new_lock(
         return;
     }
 
+    lock_ptr->server_ptr = lock_mgr_ptr->server_ptr;
+
     bs_log(BS_INFO, "Lock manager %p: New lock %p", lock_mgr_ptr, lock_ptr);
 }
 /* ------------------------------------------------------------------------- */
@@ -402,6 +406,19 @@ void _wlmaker_lock_if_ready(wlmaker_lock_t *lock_ptr)
                        _wlmaker_lock_output_surface_is_committed,
                        NULL)) return;
     if (lock_ptr->locked) return;
+
+    // An open right-click menu sees a press outside of it only through its
+    // pointer grab, which the lock cancels: It would stay open past unlock.
+    if (NULL != lock_ptr->server_ptr) {
+        wlmaker_context_menu_cancel(lock_ptr->server_ptr, NULL);
+        wlmaker_root_menu_t *root_menu_ptr =
+            lock_ptr->server_ptr->root_menu_ptr;
+        if (NULL != root_menu_ptr &&
+            WLMTK_MENU_MODE_RIGHTCLICK == wlmtk_menu_get_mode(
+                wlmaker_root_menu_menu(root_menu_ptr))) {
+            wlmtk_menu_set_open(wlmaker_root_menu_menu(root_menu_ptr), false);
+        }
+    }
 
     if (!wlmtk_desktop_lock(lock_ptr->desktop_ptr, _wlmaker_lock_element(lock_ptr))) {
         if (NULL != lock_ptr->wlr_session_lock_v1_ptr->resource) {
