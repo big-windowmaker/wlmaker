@@ -1008,34 +1008,20 @@ void _wlmdock_set_positioning(
 }
 
 /* ------------------------------------------------------------------------- */
-/** Stores the launchers, in their order from the anchor, in the state. */
-static void _wlmdock_store_launchers(wlmdock_t *dock_ptr)
+/** Stores `array_ptr` as the dock's launchers in the state. */
+static void _wlmdock_store_launchers_array(
+    wlmdock_t *dock_ptr,
+    bspl_array_t *array_ptr)
 {
-    size_t n = wlmdock_tilebox_tiles(dock_ptr->tilebox_ptr, NULL, 0);
-    wlmtk_tile_t **tiles_ptr = NULL;
-    if (0 < n) {
-        tiles_ptr = logged_calloc(n, sizeof(wlmtk_tile_t*));
-        if (NULL == tiles_ptr) return;
-        wlmdock_tilebox_tiles(dock_ptr->tilebox_ptr, tiles_ptr, n);
-    }
-    bspl_array_t *array_ptr = bspl_array_create();
     bspl_dict_t *values_ptr = bspl_dict_create();
-    bool rv = NULL != array_ptr && NULL != values_ptr;
-    for (size_t i = 0; rv && i < n; ++i) {
-        wlmdock_launcher_t *l_ptr = wlmdock_launcher_from_tile(tiles_ptr[i]);
-        if (NULL == l_ptr) continue;
-        rv = bspl_array_push_back(
-            array_ptr, bspl_object_from_dict(wlmdock_launcher_dict(l_ptr)));
-    }
-    rv = rv && bspl_dict_add(values_ptr, "Launchers",
-                             bspl_object_from_array(array_ptr));
-    rv = rv && wlmaker_state_store_section(
-        dock_ptr->files_ptr, dock_ptr->state_fname_ptr,
-        dock_ptr->section_ptr, values_ptr);
+    bool rv = NULL != values_ptr &&
+        bspl_dict_add(values_ptr, "Launchers",
+                      bspl_object_from_array(array_ptr)) &&
+        wlmaker_state_store_section(
+            dock_ptr->files_ptr, dock_ptr->state_fname_ptr,
+            dock_ptr->section_ptr, values_ptr);
     if (!rv) bs_log(BS_WARNING, "wlmdock: Failed to store the launchers.");
-    if (NULL != array_ptr) bspl_array_unref(array_ptr);
     if (NULL != values_ptr) bspl_dict_unref(values_ptr);
-    if (NULL != tiles_ptr) free(tiles_ptr);
 
     // The Clip leaves room for its launchers: Tell the compositor (signals
     // SIGUSR1) to update it.
@@ -1050,6 +1036,34 @@ static void _wlmdock_store_launchers(wlmdock_t *dock_ptr)
                    (int)ucred.pid);
         }
     }
+}
+
+/* ------------------------------------------------------------------------- */
+/** Stores the launchers, in their order from the anchor, in the state. */
+static void _wlmdock_store_launchers(wlmdock_t *dock_ptr)
+{
+    size_t n = wlmdock_tilebox_tiles(dock_ptr->tilebox_ptr, NULL, 0);
+    wlmtk_tile_t **tiles_ptr = NULL;
+    if (0 < n) {
+        tiles_ptr = logged_calloc(n, sizeof(wlmtk_tile_t*));
+        if (NULL == tiles_ptr) return;
+        wlmdock_tilebox_tiles(dock_ptr->tilebox_ptr, tiles_ptr, n);
+    }
+    bspl_array_t *array_ptr = bspl_array_create();
+    bool rv = NULL != array_ptr;
+    for (size_t i = 0; rv && i < n; ++i) {
+        wlmdock_launcher_t *l_ptr = wlmdock_launcher_from_tile(tiles_ptr[i]);
+        if (NULL == l_ptr) continue;
+        rv = bspl_array_push_back(
+            array_ptr, bspl_object_from_dict(wlmdock_launcher_dict(l_ptr)));
+    }
+    if (rv) {
+        _wlmdock_store_launchers_array(dock_ptr, array_ptr);
+    } else {
+        bs_log(BS_WARNING, "wlmdock: Failed to store the launchers.");
+    }
+    if (NULL != array_ptr) bspl_array_unref(array_ptr);
+    if (NULL != tiles_ptr) free(tiles_ptr);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1387,8 +1401,9 @@ static void _wlmdock_restore_launchers(wlmdock_t *dock_ptr)
     bspl_array_unref(defaults_ptr);
     if (NULL == a) return;
     _wlmdock_set_launchers(dock_ptr, a);
+    // Not those on the dock: It leaves out launchers without icon.
+    _wlmdock_store_launchers_array(dock_ptr, a);
     bspl_array_unref(a);
-    _wlmdock_store_launchers(dock_ptr);
 }
 
 /* ------------------------------------------------------------------------- */
