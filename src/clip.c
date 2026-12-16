@@ -4036,11 +4036,35 @@ static bool _wlmaker_clip_add_string(
 
 /* ------------------------------------------------------------------------- */
 /**
+ * Adds `Main` to a section: Where the Dock's main tile (or the Clip) is, on
+ * its output.
+ */
+static bool _wlmaker_clip_add_main(
+    wlmaker_clip_t *clip_ptr,
+    bool dock,
+    bspl_dict_t *section_ptr)
+{
+    struct wlr_output *wlr_output_ptr = _wlmaker_clip_output(clip_ptr, dock);
+    const wlmaker_clip_spot_t *spot_ptr = &clip_ptr->spots[dock ? 1 : 0];
+    if (NULL == wlr_output_ptr || 0 == spot_ptr->place.edge) return true;
+    struct wlr_box output;
+    wlr_output_layout_get_box(clip_ptr->server_ptr->wlr_output_layout_ptr,
+                              wlr_output_ptr, &output);
+    int size = clip_ptr->super_tile.style.size;
+    struct wlr_box tile = wlmaker_dock_place_box(
+        spot_ptr->place, &spot_ptr->area, size, size);
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%d,%d", tile.x - output.x, tile.y - output.y);
+    return _wlmaker_clip_add_string(section_ptr, "Main", buf);
+}
+
+/* ------------------------------------------------------------------------- */
+/**
  * Adds the layout of the Clip's grid to `dict_ptr`, as section "Clip":
  * `Cells`, the cell of each launcher `wlmdock --clip` shows; `Origin`, the
  * slot its surface starts at (1, after the Clip; 0 with a launcher beside
  * the Clip); `Positions` (the slot of the dock-apps in the column) and
- * `DockappCells` for other clients.
+ * `DockappCells` for other clients; `Main`, see @ref _wlmaker_clip_add_main.
  */
 static bool _wlmaker_clip_grid_layout_section(
     wlmaker_clip_t *clip_ptr,
@@ -4082,6 +4106,7 @@ static bool _wlmaker_clip_grid_layout_section(
                       bspl_object_from_dict(positions_ptr)) &&
         bspl_dict_add(section_ptr, "DockappCells",
                       bspl_object_from_dict(dockapp_cells_ptr)) &&
+        _wlmaker_clip_add_main(clip_ptr, false, section_ptr) &&
         bspl_dict_add(dict_ptr, "Clip", bspl_object_from_dict(section_ptr));
     if (NULL != dockapp_cells_ptr) bspl_dict_unref(dockapp_cells_ptr);
     if (NULL != positions_ptr) bspl_dict_unref(positions_ptr);
@@ -4143,6 +4168,8 @@ static bool _wlmaker_clip_layout_section(
                       bspl_object_from_array(gaps_ptr)) &&
         bspl_dict_add(section_dict_ptr, "Positions",
                       bspl_object_from_dict(positions_ptr)) &&
+        _wlmaker_clip_add_main(
+            clip_ptr, WLMAKER_COLUMN_DOCK == id, section_dict_ptr) &&
         bspl_dict_add(dict_ptr, section_ptr,
                       bspl_object_from_dict(section_dict_ptr));
     if (NULL != positions_ptr) bspl_dict_unref(positions_ptr);
