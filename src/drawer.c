@@ -329,25 +329,8 @@ void wlmaker_drawer_update_position(wlmaker_drawer_t *drawer_ptr)
     int margin_width = drawer_ptr->server_ptr->style_ptr->dock.margin.width;
     wlmtk_dock_positioning_t pos = *wlmtk_dock_get_positioning(
         drawer_ptr->row_ptr);
-    wlmaker_dock_place_t place;
-    if (wlmaker_clip_get_place(drawer_ptr->server_ptr, true, &place)) {
-        pos.anchor = place.edge;
-        // While dragged, the Dock may be at the other side, or output.
-        struct wlr_output_layout *layout_ptr =
-            drawer_ptr->server_ptr->wlr_output_layout_ptr;
-        int x = column.x + column.size / 2, y = column.y + column.size / 2;
-        struct wlr_output *wlr_output_ptr = wlr_output_layout_output_at(
-            layout_ptr, x, y);
-        struct wlr_box box;
-        wlr_output_layout_get_box(layout_ptr, wlr_output_ptr, &box);
-        if (NULL != wlr_output_ptr && wlmaker_dock_place_vertical(place)) {
-            pos.anchor = x < box.x + box.width / 2 ?
-                WLR_EDGE_LEFT : WLR_EDGE_RIGHT;
-        } else if (NULL != wlr_output_ptr) {
-            pos.anchor = y < box.y + box.height / 2 ?
-                WLR_EDGE_TOP : WLR_EDGE_BOTTOM;
-        }
-    }
+    uint32_t side = wlmaker_clip_dock_side(drawer_ptr->server_ptr);
+    if (0 != side) pos.anchor = side;
     // Next to the drawer's tile, away from the Dock's edge.
     switch (pos.anchor) {
     case WLR_EDGE_RIGHT:

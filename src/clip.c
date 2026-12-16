@@ -103,6 +103,8 @@ typedef struct {
     int                       from_x;
     /** Position of the first tile before the drag. */
     int                       from_y;
+    /** Side the dragged Dock is at: As if dropped there. 0 before it moves. */
+    uint32_t                  side;
 } wlmaker_clip_drag_t;
 
 /** Clip handle. */
@@ -844,8 +846,16 @@ void wlmaker_clip_move_dock(
 {
     wlmaker_clip_t *clip_ptr = server_ptr->clip_ptr;
     if (NULL == clip_ptr) return;
-    _wlmaker_clip_put(
-        clip_ptr, dock, place, _wlmaker_clip_output(clip_ptr, dock));
+    _wlmaker_clip_put(clip_ptr, dock, place, NULL);
+}
+
+/* ------------------------------------------------------------------------- */
+uint32_t wlmaker_clip_dock_side(wlmaker_server_t *server_ptr)
+{
+    const wlmaker_clip_t *clip_ptr = server_ptr->clip_ptr;
+    if (NULL == clip_ptr) return 0;
+    return 0 != clip_ptr->drag.side ?
+        clip_ptr->drag.side : clip_ptr->spots[1].place.edge;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -891,6 +901,10 @@ void wlmaker_clip_drag_motion(
     if (NULL == clip_ptr ||
         !_wlmaker_clip_dragged_tile(
             clip_ptr, x, y, &tile_x, &tile_y, &wlr_output_ptr)) return;
+    if (clip_ptr->drag.dock) {
+        clip_ptr->drag.side = _wlmaker_clip_place_at(
+            clip_ptr, true, wlr_output_ptr, tile_x, tile_y).edge;
+    }
     _wlmaker_clip_set_drag_offset(
         clip_ptr,
         tile_x - clip_ptr->drag.from_x,
@@ -925,6 +939,7 @@ void wlmaker_clip_drag_cancel(wlmaker_server_t *server_ptr)
 {
     wlmaker_clip_t *clip_ptr = server_ptr->clip_ptr;
     if (NULL == clip_ptr || !clip_ptr->drag.active) return;
+    clip_ptr->drag.side = 0;
     _wlmaker_clip_set_drag_offset(clip_ptr, 0, 0);
     clip_ptr->drag.active = false;
     // What changed meanwhile.
@@ -2977,6 +2992,7 @@ wlmaker_dock_place_t _wlmaker_clip_place_at(
  * Puts the Clip (or the Dock) at `place` of the output, and keeps it off the
  * other one: It moves aside; without room, or if put right onto the other
  * one's first tile, they swap. Stores both, and moves all that is part of them.
+ * Without an output, it stays on the one it is on, and the stored one is kept.
  */
 void _wlmaker_clip_put(
     wlmaker_clip_t *clip_ptr,
@@ -2986,8 +3002,10 @@ void _wlmaker_clip_put(
 {
     const wlmaker_clip_spot_t *spot_ptr = &clip_ptr->spots[dock ? 1 : 0];
     const wlmaker_clip_spot_t *other_ptr = &clip_ptr->spots[dock ? 0 : 1];
-    if (0 == spot_ptr->put.edge || NULL == wlr_output_ptr) return;
     struct wlr_output *from_ptr = _wlmaker_clip_output(clip_ptr, dock);
+    struct wlr_output *stored_ptr = wlr_output_ptr;
+    if (NULL == wlr_output_ptr) wlr_output_ptr = from_ptr;
+    if (0 == spot_ptr->put.edge || NULL == wlr_output_ptr) return;
 
     bool swap = false;
     if (0 != other_ptr->put.edge &&
@@ -3024,9 +3042,9 @@ void _wlmaker_clip_put(
         _wlmaker_clip_store_spot(
             clip_ptr, !dock,
             _wlmaker_clip_place_at(clip_ptr, !dock, from_ptr, tile.x, tile.y),
-            from_ptr);
+            from_ptr == wlr_output_ptr ? NULL : from_ptr);
     }
-    _wlmaker_clip_store_spot(clip_ptr, dock, place, wlr_output_ptr);
+    _wlmaker_clip_store_spot(clip_ptr, dock, place, stored_ptr);
     _wlmaker_clip_reload_launchers(clip_ptr);
     _wlmaker_clip_signal_wlmdock(clip_ptr->server_ptr);
 }
@@ -3034,7 +3052,8 @@ void _wlmaker_clip_put(
 /* ------------------------------------------------------------------------- */
 /**
  * Stores where the Clip (or the Dock) is put. The output only if it's not the
- * one stored: The default is whichever is the primary output.
+ * one stored: The default is whichever is the primary output. NULL keeps the
+ * one stored, also while that is gone.
  */
 bool _wlmaker_clip_store_spot(
     wlmaker_clip_t *clip_ptr,
@@ -3044,7 +3063,8 @@ bool _wlmaker_clip_store_spot(
 {
     bspl_dict_t *dict_ptr = wlmaker_dock_place_encode(place);
     bool rv = NULL != dict_ptr;
-    if (rv && wlr_output_ptr != wlmbe_output_description_first_fnmatch(
+    if (rv && NULL != wlr_output_ptr &&
+        wlr_output_ptr != wlmbe_output_description_first_fnmatch(
             &clip_ptr->spots[dock ? 1 : 0].output_description,
             clip_ptr->server_ptr->wlr_output_layout_ptr)) {
         bspl_dict_t *output_dict_ptr = bspl_dict_create();

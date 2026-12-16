@@ -153,6 +153,9 @@ bool wlmaker_clip_get_place(
     bool dock,
     wlmaker_dock_place_t *place_ptr);
 
+/** @return The edge the Dock is at, also while dragged. 0 if there is none. */
+uint32_t wlmaker_clip_dock_side(wlmaker_server_t *server_ptr);
+
 /**
  * Starts dragging the Dock (or the Clip), held at `x`, `y`: All its icons
  * follow the pointer, to any output.
