@@ -414,6 +414,20 @@ wlmtk_layer_t *wlmtk_desktop_get_layer(
     wlmtk_desktop_layer_t layer);
 
 /**
+ * Returns the area of `wlr_output_ptr` that docks are positioned in: The
+ * output's, minus the exclusive zones of the panels that span a full edge, in
+ * any layer. See @ref wlmtk_panel_set_docked.
+ *
+ * @param desktop_ptr
+ * @param wlr_output_ptr
+ *
+ * @return The area, in layout coordinates.
+ */
+struct wlr_box wlmtk_desktop_get_dock_area(
+    wlmtk_desktop_t *desktop_ptr,
+    struct wlr_output *wlr_output_ptr);
+
+/**
  * Returns the area of `wlr_output_ptr` that is usable for windows: The output's
  * extents, minus the exclusive zones of panels (eg. docks, layer shells) in
  * all of the desktop's layers.

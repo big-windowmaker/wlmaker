@@ -201,9 +201,10 @@ void wlmtk_layer_reconfigure_output(
     // of the output with an exclusive zone (eg. a shelf across the bottom),
     // then the others (eg. the Clip and Dock), within what remains.
     wlmtk_layer_reconfigure_output_pass(
-        layer_ptr, wlr_output_ptr, usable_area_ptr, true);
+        layer_ptr, wlr_output_ptr, usable_area_ptr, NULL);
+    const struct wlr_box dock_area = *usable_area_ptr;
     wlmtk_layer_reconfigure_output_pass(
-        layer_ptr, wlr_output_ptr, usable_area_ptr, false);
+        layer_ptr, wlr_output_ptr, usable_area_ptr, &dock_area);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -211,7 +212,7 @@ void wlmtk_layer_reconfigure_output_pass(
     wlmtk_layer_t *layer_ptr,
     struct wlr_output *wlr_output_ptr,
     struct wlr_box *usable_area_ptr,
-    bool full_edge)
+    const struct wlr_box *dock_area_ptr)
 {
     wlmtk_layer_output_t *layer_output_ptr = wlmtk_output_tracker_get_output(
         layer_ptr->output_tracker_ptr,
@@ -234,11 +235,26 @@ void wlmtk_layer_reconfigure_output_pass(
          dlnode_ptr != NULL;
          dlnode_ptr = dlnode_ptr->next_ptr) {
         wlmtk_panel_t *panel_ptr = wlmtk_panel_from_dlnode(dlnode_ptr);
-        if (wlmtk_panel_spans_full_edge(panel_ptr) != full_edge) continue;
+        if (wlmtk_panel_spans_full_edge(panel_ptr) ==
+            (NULL != dock_area_ptr)) continue;
 
         struct wlr_box new_usable_area = *usable_area_ptr;
-        struct wlr_box panel_dimensions = wlmtk_panel_compute_dimensions(
-            panel_ptr, &full_extents, &new_usable_area);
+        struct wlr_box panel_dimensions;
+        if (NULL != dock_area_ptr && panel_ptr->docked) {
+            struct wlr_box area = *dock_area_ptr;
+            panel_dimensions = wlmtk_panel_compute_dimensions(
+                panel_ptr, dock_area_ptr, &area);
+            // Docks at the same edge share the zone: The larger one counts.
+            // No overlap: The zones leave nothing, as when subtracted.
+            if (!wlr_box_intersection(
+                    &new_usable_area, usable_area_ptr, &area)) {
+                new_usable_area.x = area.x;
+                new_usable_area.y = area.y;
+            }
+        } else {
+            panel_dimensions = wlmtk_panel_compute_dimensions(
+                panel_ptr, &full_extents, &new_usable_area);
+        }
 
         if (wlmtk_panel_element(panel_ptr)->visible) {
             *usable_area_ptr = new_usable_area;
@@ -250,9 +266,46 @@ void wlmtk_layer_reconfigure_output_pass(
             panel_dimensions.height);
         wlmtk_element_set_position(
             wlmtk_panel_element(panel_ptr),
-            panel_dimensions.x,
-            panel_dimensions.y);
+            panel_dimensions.x + panel_ptr->drag_x,
+            panel_dimensions.y + panel_ptr->drag_y);
     }
+}
+
+/* ------------------------------------------------------------------------- */
+void wlmtk_layer_subtract_full_edge(
+    wlmtk_layer_t *layer_ptr,
+    struct wlr_output *wlr_output_ptr,
+    struct wlr_box *area_ptr)
+{
+    wlmtk_layer_output_t *layer_output_ptr = wlmtk_output_tracker_get_output(
+        layer_ptr->output_tracker_ptr,
+        wlr_output_ptr);
+    if (NULL == layer_output_ptr) return;
+    for (bs_dllist_node_t *dlnode_ptr = layer_output_ptr->panels.head_ptr;
+         dlnode_ptr != NULL;
+         dlnode_ptr = dlnode_ptr->next_ptr) {
+        wlmtk_panel_t *panel_ptr = wlmtk_panel_from_dlnode(dlnode_ptr);
+        if (!wlmtk_panel_spans_full_edge(panel_ptr) ||
+            !wlmtk_panel_element(panel_ptr)->visible) continue;
+        const struct wlr_box area = *area_ptr;
+        wlmtk_panel_compute_dimensions(panel_ptr, &area, area_ptr);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+bool wlmtk_layer_has_output(
+    wlmtk_layer_t *layer_ptr,
+    struct wlr_output *wlr_output_ptr)
+{
+    return NULL != wlmtk_output_tracker_get_output(
+        layer_ptr->output_tracker_ptr, wlr_output_ptr);
+}
+
+/* ------------------------------------------------------------------------- */
+struct wlr_output *wlmtk_layer_output_get_wlr_output(
+    wlmtk_layer_output_t *layer_output_ptr)
+{
+    return layer_output_ptr->wlr_output_ptr;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -388,6 +441,7 @@ void _wlmtk_layer_output_destroy(
 static void test_multi_output(bs_test_t *test_ptr);
 static void test_layout(bs_test_t *test_ptr);
 static void test_full_edge(bs_test_t *test_ptr);
+static void test_docked(bs_test_t *test_ptr);
 static void test_panel_without_destroy(bs_test_t *test_ptr);
 
 /** Test cases */
@@ -395,6 +449,7 @@ static const bs_test_case_t _wlmtk_layer_test_cases[] = {
     { 1, "multi_output", test_multi_output },
     { 1, "layout", test_layout },
     { 1, "full_edge", test_full_edge },
+    { 1, "docked", test_docked },
     { 1, "panel_without_destroy", test_panel_without_destroy },
     BS_TEST_CASE_SENTINEL()
 };
@@ -715,6 +770,85 @@ void test_full_edge(bs_test_t *test_ptr)
     wlmtk_fake_panel_destroy(dock_ptr);
     wlmtk_layer_remove_panel(layer_ptr, &clip_ptr->panel);
     wlmtk_fake_panel_destroy(clip_ptr);
+    wlmtk_layer_destroy(layer_ptr);
+    wlr_output_layout_remove(wlr_output_layout_ptr, &output);
+    wlr_output_layout_destroy(wlr_output_layout_ptr);
+    wl_display_destroy(display_ptr);
+}
+
+/* ------------------------------------------------------------------------- */
+/**
+ * Docks at the same edge don't push each other, stay above a shelf, and are
+ * shown at their drag offset.
+ */
+void test_docked(bs_test_t *test_ptr)
+{
+    struct wl_display *display_ptr = wl_display_create();
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, display_ptr);
+    struct wlr_output_layout *wlr_output_layout_ptr =
+        wlr_output_layout_create(display_ptr);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, wlr_output_layout_ptr);
+    struct wlr_output output = { .width = 1024, .height = 768, .scale = 1 };
+    wlmtk_test_wlr_output_init(&output);
+    wlr_output_layout_add(wlr_output_layout_ptr, &output, 0, 0);
+    wlmtk_layer_t *layer_ptr = wlmtk_layer_create(wlr_output_layout_ptr);
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, layer_ptr);
+
+    // A 64px and a 50px wide dock, at both ends of the left edge; more of the
+    // second one next to it, without a zone; a shelf across the bottom; and
+    // a panel that avoids the zones.
+    static const wlmtk_panel_positioning_t positioning[5] = {
+        { .desired_width = 64, .desired_height = 200, .exclusive_zone = 64,
+          .anchor = WLR_EDGE_LEFT | WLR_EDGE_TOP,
+          .exclusive_edge = WLR_EDGE_LEFT },
+        { .desired_width = 50, .desired_height = 100, .exclusive_zone = 50,
+          .anchor = WLR_EDGE_LEFT | WLR_EDGE_BOTTOM,
+          .exclusive_edge = WLR_EDGE_LEFT },
+        { .desired_width = 50, .desired_height = 100, .exclusive_zone = -1,
+          .anchor = WLR_EDGE_LEFT | WLR_EDGE_BOTTOM, .margin_left = 50 },
+        { .desired_height = 30, .exclusive_zone = 30,
+          .anchor = WLR_EDGE_LEFT | WLR_EDGE_RIGHT | WLR_EDGE_BOTTOM },
+        { .desired_width = 10, .desired_height = 10,
+          .anchor = WLR_EDGE_LEFT | WLR_EDGE_TOP },
+    };
+    wlmtk_fake_panel_t *fp[5];
+    wlmtk_element_t *e[5];
+    for (size_t i = 0; i < 5; ++i) {
+        fp[i] = BS_ASSERT_NOTNULL(wlmtk_fake_panel_create(&positioning[i]));
+        e[i] = wlmtk_panel_element(&fp[i]->panel);
+        wlmtk_panel_set_docked(&fp[i]->panel, i < 3);
+        wlmtk_element_set_visible(e[i], true);
+        BS_TEST_VERIFY_TRUE(
+            test_ptr,
+            wlmtk_layer_add_panel(layer_ptr, &fp[i]->panel, &output));
+    }
+    BS_TEST_VERIFY_EQ(test_ptr, 0, e[0]->x);
+    BS_TEST_VERIFY_EQ(test_ptr, 0, e[1]->x);
+    BS_TEST_VERIFY_EQ(test_ptr, 768 - 30 - 100, e[1]->y);
+    BS_TEST_VERIFY_EQ(test_ptr, 50, e[2]->x);
+    BS_TEST_VERIFY_EQ(test_ptr, 768 - 30 - 100, e[2]->y);
+    BS_TEST_VERIFY_EQ(test_ptr, 64, e[4]->x);
+
+    struct wlr_box area = { .width = 1024, .height = 768 };
+    wlmtk_layer_reconfigure_output(layer_ptr, &output, &area);
+    WLMTK_TEST_VERIFY_WLRBOX_EQ(test_ptr, 64, 0, 960, 738, area);
+    area = (struct wlr_box){ .width = 1024, .height = 768 };
+    wlmtk_layer_subtract_full_edge(layer_ptr, &output, &area);
+    WLMTK_TEST_VERIFY_WLRBOX_EQ(test_ptr, 0, 0, 1024, 738, area);
+
+    // Dragged: Moves at once, and the next layout keeps it there.
+    wlmtk_panel_set_drag_offset(&fp[0]->panel, 300, 20);
+    BS_TEST_VERIFY_EQ(test_ptr, 300, e[0]->x);
+    BS_TEST_VERIFY_EQ(test_ptr, 20, e[0]->y);
+    area = (struct wlr_box){ .width = 1024, .height = 768 };
+    wlmtk_layer_reconfigure_output(layer_ptr, &output, &area);
+    WLMTK_TEST_VERIFY_WLRBOX_EQ(test_ptr, 64, 0, 960, 738, area);
+    BS_TEST_VERIFY_EQ(test_ptr, 300, e[0]->x);
+    BS_TEST_VERIFY_EQ(test_ptr, 20, e[0]->y);
+    wlmtk_panel_set_drag_offset(&fp[0]->panel, 0, 0);
+    BS_TEST_VERIFY_EQ(test_ptr, 0, e[0]->x);
+    BS_TEST_VERIFY_EQ(test_ptr, 0, e[0]->y);
+
     wlmtk_layer_destroy(layer_ptr);
     wlr_output_layout_remove(wlr_output_layout_ptr, &output);
     wlr_output_layout_destroy(wlr_output_layout_ptr);

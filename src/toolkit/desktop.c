@@ -805,6 +805,21 @@ wlmtk_layer_t *wlmtk_desktop_get_layer(
     return desktop_ptr->layer_ptrs[layer];
 }
 
+/* ------------------------------------------------------------------------- */
+struct wlr_box wlmtk_desktop_get_dock_area(
+    wlmtk_desktop_t *desktop_ptr,
+    struct wlr_output *wlr_output_ptr)
+{
+    struct wlr_box area;
+    wlr_output_layout_get_box(
+        desktop_ptr->wlr_output_layout_ptr, wlr_output_ptr, &area);
+    for (int i = 0; i < WLMTK_DESKTOP_LAYER_OVERLAY + 1; ++i) {
+        wlmtk_layer_subtract_full_edge(
+            desktop_ptr->layer_ptrs[i], wlr_output_ptr, &area);
+    }
+    return area;
+}
+
 /* == Local (static) methods =============================================== */
 
 /* ------------------------------------------------------------------------- */
@@ -836,13 +851,15 @@ void _wlmtk_desktop_element_layout(wlmtk_element_t *element_ptr)
         // layers: Their exclusive zones count for the other panels of every
         // layer (eg. the appicons, in the bottom layer, stay above a shelf
         // across the bottom in the top layer).
+        struct wlr_box dock_area;
         for (int pass = 0; pass < 2; ++pass) {
+            dock_area = usable_area;
             for (int i = 0; i < WLMTK_DESKTOP_LAYER_OVERLAY + 1; ++i) {
                 wlmtk_layer_reconfigure_output_pass(
                     desktop_ptr->layer_ptrs[i],
                     wlr_output_layout_output_ptr->output,
                     &usable_area,
-                    0 == pass);
+                    0 == pass ? NULL : &dock_area);
             }
         }
 

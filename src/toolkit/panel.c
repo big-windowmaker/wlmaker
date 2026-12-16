@@ -157,6 +157,27 @@ void wlmtk_panel_commit(
 }
 
 /* ------------------------------------------------------------------------- */
+void wlmtk_panel_set_docked(wlmtk_panel_t *panel_ptr, bool docked)
+{
+    panel_ptr->docked = docked;
+}
+
+/* ------------------------------------------------------------------------- */
+void wlmtk_panel_set_drag_offset(wlmtk_panel_t *panel_ptr, int x, int y)
+{
+    int dx = x - panel_ptr->drag_x;
+    int dy = y - panel_ptr->drag_y;
+    if (0 == dx && 0 == dy) return;
+    panel_ptr->drag_x = x;
+    panel_ptr->drag_y = y;
+
+    wlmtk_element_t *element_ptr = wlmtk_panel_element(panel_ptr);
+    int element_x, element_y;
+    wlmtk_element_get_position(element_ptr, &element_x, &element_y);
+    wlmtk_element_set_position(element_ptr, element_x + dx, element_y + dy);
+}
+
+/* ------------------------------------------------------------------------- */
 bool wlmtk_panel_spans_full_edge(const wlmtk_panel_t *panel_ptr)
 {
     if (0 >= panel_ptr->positioning.exclusive_zone) return false;

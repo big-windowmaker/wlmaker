@@ -108,6 +108,12 @@ struct _wlmtk_panel_t {
 
     /** Positioning parameters. */
     wlmtk_panel_positioning_t positioning;
+    /** Whether the panel is part of a dock. See @ref wlmtk_panel_set_docked. */
+    bool                      docked;
+    /** Horizontal offset. See @ref wlmtk_panel_set_drag_offset. */
+    int                       drag_x;
+    /** Vertical offset. See @ref wlmtk_panel_set_drag_offset. */
+    int                       drag_y;
 };
 
 /**
@@ -210,6 +216,28 @@ void wlmtk_panel_commit(
  * @return true if the panel spans a full edge, exclusively.
  */
 bool wlmtk_panel_spans_full_edge(const wlmtk_panel_t *panel_ptr);
+
+/**
+ * Has the panel positioned as part of a dock (the Dock, the Clip): Only
+ * panels spanning a full edge push it inward, not the zones of others. So two
+ * docks may share an edge, and the panels that make up one stay together.
+ *
+ * Takes effect when the panel's layer is configured next.
+ *
+ * @param panel_ptr
+ * @param docked
+ */
+void wlmtk_panel_set_docked(wlmtk_panel_t *panel_ptr, bool docked);
+
+/**
+ * Shows the panel at an offset from its position, eg. while being dragged.
+ * The exclusive zone remains where it was.
+ *
+ * @param panel_ptr
+ * @param x
+ * @param y
+ */
+void wlmtk_panel_set_drag_offset(wlmtk_panel_t *panel_ptr, int x, int y);
 
 /**
  * Computes the requested dimension for the panel.
