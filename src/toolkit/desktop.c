@@ -820,6 +820,12 @@ struct wlr_box wlmtk_desktop_get_dock_area(
     return area;
 }
 
+/* ------------------------------------------------------------------------- */
+bool wlmtk_desktop_pointer_is_grabbed(wlmtk_desktop_t *desktop_ptr)
+{
+    return NULL != desktop_ptr->container.pointer_grab_element_ptr;
+}
+
 /* == Local (static) methods =============================================== */
 
 /* ------------------------------------------------------------------------- */
@@ -1973,7 +1979,9 @@ void test_lock_cancels_pointer_grab(bs_test_t *test_ptr)
 
     // A grab taken while locked (an X11 menu waiting for the release) yields
     // to the lock at the next motion.
+    BS_TEST_VERIFY_FALSE(test_ptr, wlmtk_desktop_pointer_is_grabbed(d));
     wlmtk_container_pointer_grab(&d->container, &menu_ptr->element);
+    BS_TEST_VERIFY_TRUE(test_ptr, wlmtk_desktop_pointer_is_grabbed(d));
     menu_ptr->pointer_grab_cancel_called = false;
     lock_ptr->pointer_accepts_motion_called = false;
     mev.x = 20;

@@ -1383,6 +1383,10 @@ bool _wlmaker_toplevel_icon_element_pointer_accepts_motion(
         }
     } else {
         _wlmaker_toplevel_icon_balloon(toplevel_icon_ptr, motion_event_ptr);
+    }
+    bool rv = toplevel_icon_ptr->orig_element_vmt.pointer_accepts_motion(
+        element_ptr, motion_event_ptr);
+    if (rv && !toplevel_icon_ptr->dragging) {
         int column = wlmaker_clip_dockapps_column_of(
             server_ptr, &toplevel_icon_ptr->super_tile);
         if (0 <= column) {
@@ -1392,8 +1396,7 @@ bool _wlmaker_toplevel_icon_element_pointer_accepts_motion(
         wlmaker_drawer_t *drawer_ptr = wlmaker_clip_drawer(server_ptr, column);
         if (NULL != drawer_ptr) wlmaker_drawer_hovered(drawer_ptr);
     }
-    return toplevel_icon_ptr->orig_element_vmt.pointer_accepts_motion(
-        element_ptr, motion_event_ptr);
+    return rv;
 }
 
 /* ------------------------------------------------------------------------- */

@@ -960,7 +960,8 @@ bool _wlmaker_layer_panel_element_pointer_accepts_motion(
 
     bool rv = layer_panel_ptr->orig_element_vmt.pointer_accepts_motion(
         element_ptr, motion_event_ptr);
-    if (layer_panel_ptr->is_dock || layer_panel_ptr->is_clip_launchers) {
+    if (rv && (layer_panel_ptr->is_dock ||
+               layer_panel_ptr->is_clip_launchers)) {
         wlmaker_clip_dock_hovered(server_ptr, layer_panel_ptr->is_dock);
     }
     if ((layer_panel_ptr->is_dock || layer_panel_ptr->is_clip_launchers ||

@@ -1846,15 +1846,9 @@ void wlmaker_clip_dock_hovered(
 {
     wlmaker_clip_t *clip_ptr = server_ptr->clip_ptr;
     int i = dock ? 1 : 0;
-    if (NULL == clip_ptr ||
+    // Once raised, the timer finds out when the pointer is away.
+    if (NULL == clip_ptr || clip_ptr->raised[i] ||
         WLMAKER_DOCK_LEVEL_AUTO_RAISE_LOWER != clip_ptr->level[i]) return;
-    if (clip_ptr->raised[i]) {
-        // Stays raised.
-        if (NULL != clip_ptr->level_timer_ptr[i]) {
-            wl_event_source_timer_update(clip_ptr->level_timer_ptr[i], 0);
-        }
-        return;
-    }
     if (NULL == clip_ptr->level_timer_ptr[i]) {
         clip_ptr->level_timer_ptr[i] = wl_event_loop_add_timer(
             wl_display_get_event_loop(server_ptr->wl_display_ptr),
@@ -3463,14 +3457,17 @@ static void _wlmaker_clip_level_timer(wlmaker_clip_t *clip_ptr, bool dock)
         clip_ptr->level_timer_ptr[i] = NULL;
     }
     if (WLMAKER_DOCK_LEVEL_AUTO_RAISE_LOWER != clip_ptr->level[i]) return;
+    // Changing the layer takes the pointer's grab away, and ends a drag: Waits.
+    bool grabbed = wlmtk_desktop_pointer_is_grabbed(
+        clip_ptr->server_ptr->desktop_ptr);
     bool on = _wlmaker_clip_pointer_on(clip_ptr, dock);
-    if (on != clip_ptr->raised[i]) {
+    if (!grabbed && on != clip_ptr->raised[i]) {
         clip_ptr->raised[i] = on;
         _wlmaker_clip_put_panels(clip_ptr, dock);
     }
     // Raised: Moving the surfaces to the other layer may lose the pointer's
     // "leave". Checks again, to lower it once the pointer is away.
-    if (clip_ptr->raised[i]) {
+    if (grabbed || clip_ptr->raised[i]) {
         clip_ptr->level_timer_ptr[i] = wl_event_loop_add_timer(
             wl_display_get_event_loop(clip_ptr->server_ptr->wl_display_ptr),
             dock ? _wlmaker_clip_handle_level_timer_dock :

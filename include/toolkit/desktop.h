@@ -427,6 +427,9 @@ struct wlr_box wlmtk_desktop_get_dock_area(
     wlmtk_desktop_t *desktop_ptr,
     struct wlr_output *wlr_output_ptr);
 
+/** @return Whether an element of the desktop holds a pointer grab. */
+bool wlmtk_desktop_pointer_is_grabbed(wlmtk_desktop_t *desktop_ptr);
+
 /**
  * Returns the area of `wlr_output_ptr` that is usable for windows: The output's
  * extents, minus the exclusive zones of panels (eg. docks, layer shells) in
