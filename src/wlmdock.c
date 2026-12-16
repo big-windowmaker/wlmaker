@@ -60,6 +60,7 @@
 
 #include "config.h"
 #include "clip_grid.h"
+#include "dock_launchers.h"
 #include "dock_position.h"
 
 #include "toolkit/toolkit.h"
@@ -1366,7 +1367,20 @@ void _wlmdock_open_main_menu(
 /** Restores the default launchers: In the state, and on the dock. */
 static void _wlmdock_restore_launchers(wlmdock_t *dock_ptr)
 {
-    bspl_array_t *a = _wlmdock_default_launchers(dock_ptr);
+    bspl_array_t *defaults_ptr = _wlmdock_default_launchers(dock_ptr);
+    if (NULL == defaults_ptr) return;
+    bspl_dict_t *state_dict_ptr = wlmaker_state_load(
+        dock_ptr->files_ptr, dock_ptr->state_fname_ptr);
+    bspl_array_t *a = NULL;
+    if (NULL != state_dict_ptr) {
+        a = wlmaker_dock_launchers_with_defaults(
+            bspl_dict_get_array(
+                bspl_dict_get_dict(state_dict_ptr, dock_ptr->section_ptr),
+                "Launchers"),
+            defaults_ptr);
+        bspl_dict_unref(state_dict_ptr);
+    }
+    bspl_array_unref(defaults_ptr);
     if (NULL == a) return;
     _wlmdock_set_launchers(dock_ptr, a);
     bspl_array_unref(a);

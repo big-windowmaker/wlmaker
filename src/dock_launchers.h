@@ -167,6 +167,28 @@ bool wlmaker_dock_launchers_set_drawer_flag(
     const char *key_ptr,
     bool value);
 
+/**
+ * @return A copy of `array_ptr` (may be NULL), with the launchers of
+ *     `defaults_ptr` that are missing at its end: Those of which neither
+ *     `AppID` nor `CommandLine` is there. To be unref-ed. NULL on error.
+ */
+bspl_array_t *wlmaker_dock_launchers_with_defaults(
+    bspl_array_t *array_ptr,
+    bspl_array_t *defaults_ptr);
+
+/**
+ * Adds the default launchers that are missing in the section, and stores
+ * them. The other launchers stay.
+ *
+ * @param server_ptr
+ * @param section_ptr         "Dock" or "Clip".
+ *
+ * @return true on success.
+ */
+bool wlmaker_dock_launchers_restore(
+    wlmaker_server_t *server_ptr,
+    const char *section_ptr);
+
 /** @return The string value of `key_ptr` in the launcher, or NULL. */
 const char *wlmaker_dock_launcher_value(
     bspl_dict_t *dict_ptr,

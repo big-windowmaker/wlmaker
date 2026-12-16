@@ -126,6 +126,85 @@ bool wlmaker_dock_launchers_store(
 }
 
 /* ------------------------------------------------------------------------- */
+bspl_array_t *wlmaker_dock_launchers_with_defaults(
+    bspl_array_t *array_ptr,
+    bspl_array_t *defaults_ptr)
+{
+    static const char *keys[] = { "AppID", "CommandLine" };
+    size_t len = NULL != array_ptr ? bspl_array_size(array_ptr) : 0;
+    bspl_array_t *n = bspl_array_create();
+    bool rv = NULL != n;
+    for (size_t i = 0; rv && i < len; ++i) {
+        rv = bspl_array_push_back(n, bspl_array_at(array_ptr, i));
+    }
+    for (size_t i = 0; rv && i < bspl_array_size(defaults_ptr); ++i) {
+        bspl_object_t *o = bspl_array_at(defaults_ptr, i);
+        bool found = false;
+        for (size_t j = 0; !found && j < len; ++j) {
+            bspl_dict_t *d = bspl_dict_from_object(bspl_array_at(array_ptr, j));
+            for (size_t k = 0; !found && k < 2; ++k) {
+                const char *a = wlmaker_dock_launcher_value(d, keys[k]);
+                const char *b = wlmaker_dock_launcher_value(
+                    bspl_dict_from_object(o), keys[k]);
+                found = NULL != a && NULL != b && 0 == strcmp(a, b);
+            }
+        }
+        if (!found) rv = bspl_array_push_back(n, o);
+    }
+    if (rv) return n;
+    if (NULL != n) bspl_array_unref(n);
+    return NULL;
+}
+
+/* ------------------------------------------------------------------------- */
+bool wlmaker_dock_launchers_restore(
+    wlmaker_server_t *server_ptr,
+    const char *section_ptr)
+{
+    bspl_dict_t *state_dict_ptr = wlmaker_state_load(
+        server_ptr->files_ptr, server_ptr->state_fname_ptr);
+    bspl_dict_t *defaults_dict_ptr = wlmaker_state_load_defaults(
+        server_ptr->files_ptr, NULL);
+    bspl_array_t *defaults_ptr = bspl_dict_get_array(
+        bspl_dict_get_dict(defaults_dict_ptr, section_ptr), "Launchers");
+    const wlmaker_clip_grid_t *grid_ptr = 0 == strcmp("Clip", section_ptr) ?
+        wlmaker_clip_grid(server_ptr, NULL) : NULL;
+
+    // A default's cell may be taken by now: It gets a free one, rather than
+    // push the icon there away.
+    bspl_array_t *free_ptr = bspl_array_create();
+    bool rv = NULL != free_ptr && NULL != defaults_ptr;
+    for (size_t i = 0; rv && i < bspl_array_size(defaults_ptr); ++i) {
+        bspl_dict_t *d = bspl_dict_from_object(bspl_array_at(defaults_ptr, i));
+        wlmaker_clip_cell_t cell;
+        if (NULL != grid_ptr && wlmaker_dock_launcher_cell(d, &cell) &&
+            SIZE_MAX != wlmaker_clip_grid_icon_at(grid_ptr, &cell, SIZE_MAX)) {
+            d = wlmaker_dock_launcher_with_cell(d, NULL);
+        } else if (NULL != d) {
+            d = bspl_dict_ref(d);
+        }
+        rv = NULL != d &&
+            bspl_array_push_back(free_ptr, bspl_object_from_dict(d));
+        if (NULL != d) bspl_dict_unref(d);
+    }
+
+    // Without the state, the launchers are unknown: They must not be replaced.
+    bspl_array_t *n = NULL;
+    if (rv && NULL != state_dict_ptr) {
+        n = wlmaker_dock_launchers_with_defaults(
+            bspl_dict_get_array(
+                bspl_dict_get_dict(state_dict_ptr, section_ptr), "Launchers"),
+            free_ptr);
+    }
+    rv = NULL != n && wlmaker_dock_launchers_store(server_ptr, section_ptr, n);
+    if (NULL != n) bspl_array_unref(n);
+    if (NULL != free_ptr) bspl_array_unref(free_ptr);
+    if (NULL != defaults_dict_ptr) bspl_dict_unref(defaults_dict_ptr);
+    if (NULL != state_dict_ptr) bspl_dict_unref(state_dict_ptr);
+    return rv;
+}
+
+/* ------------------------------------------------------------------------- */
 /** Keeps the entries of `array_ptr` whose icon is found. NULL on error. */
 static bspl_array_t *_wlmaker_dock_launchers_shown(
     wlmaker_server_t *server_ptr,
@@ -1192,6 +1271,7 @@ static void test_balloon_text(bs_test_t *test_ptr);
 static void test_index_at(bs_test_t *test_ptr);
 static void test_tile_buffer(bs_test_t *test_ptr);
 static void test_edited(bs_test_t *test_ptr);
+static void test_with_defaults(bs_test_t *test_ptr);
 static void test_stored_index(bs_test_t *test_ptr);
 static void test_command_script(bs_test_t *test_ptr);
 
@@ -1201,6 +1281,7 @@ static const bs_test_case_t _wlmaker_dock_launchers_test_cases[] = {
     { true, "index_at", test_index_at },
     { true, "tile_buffer", test_tile_buffer },
     { true, "edited", test_edited },
+    { true, "with_defaults", test_with_defaults },
     { true, "stored_index", test_stored_index },
     { true, "command_script", test_command_script },
     BS_TEST_CASE_SENTINEL()
@@ -1280,6 +1361,41 @@ void test_tile_buffer(bs_test_t *test_ptr)
         NULL);
     BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, t);
     wlr_buffer_drop(t);
+}
+
+/* ------------------------------------------------------------------------- */
+/** Restoring the defaults keeps the user's launchers, and adds no twin. */
+void test_with_defaults(bs_test_t *test_ptr)
+{
+    bspl_object_t *o = bspl_create_object_from_plist_string(
+        "({ AppID = mine; CommandLine = x; }, { CommandLine = web; },"
+        " { AppID = files; CommandLine = other; })");
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, o);
+    bspl_object_t *d = bspl_create_object_from_plist_string(
+        "({ AppID = firefox; CommandLine = web; },"
+        " { AppID = files; CommandLine = thunar; },"
+        " { AppID = term; CommandLine = t; })");
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, d);
+
+    bspl_array_t *r = wlmaker_dock_launchers_with_defaults(
+        bspl_array_from_object(o), bspl_array_from_object(d));
+    BS_TEST_VERIFY_NEQ_OR_RETURN(test_ptr, NULL, r);
+    BS_TEST_VERIFY_EQ(test_ptr, 4, bspl_array_size(r));
+    for (size_t i = 0; i < 3; ++i) {
+        BS_TEST_VERIFY_EQ(
+            test_ptr, bspl_array_at(bspl_array_from_object(o), i),
+            bspl_array_at(r, i));
+    }
+    BS_TEST_VERIFY_STREQ(
+        test_ptr, "term", wlmaker_dock_launcher_value(
+            bspl_dict_from_object(bspl_array_at(r, 3)), "AppID"));
+    bspl_array_unref(r);
+
+    r = wlmaker_dock_launchers_with_defaults(NULL, bspl_array_from_object(d));
+    BS_TEST_VERIFY_EQ(test_ptr, 3, bspl_array_size(r));
+    bspl_array_unref(r);
+    bspl_object_unref(d);
+    bspl_object_unref(o);
 }
 
 /* ------------------------------------------------------------------------- */

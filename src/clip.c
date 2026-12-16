@@ -1999,24 +1999,11 @@ static bspl_array_t *_wlmaker_clip_default_launchers(
     return a;
 }
 
-/** Context menu callback: Restores the Clip's default launchers. */
+/** Context menu callback: Adds the default launchers that are missing. */
 static void _wlmaker_clip_menu_restore(void *ud_ptr)
 {
     wlmaker_clip_t *clip_ptr = ud_ptr;
-    wlmaker_server_t *server_ptr = clip_ptr->server_ptr;
-    bspl_array_t *a = _wlmaker_clip_default_launchers(server_ptr);
-    if (NULL == a) return;
-    bspl_dict_t *d = bspl_dict_create();
-    if (NULL != d &&
-        bspl_dict_add(d, "Launchers", bspl_object_from_array(a)) &&
-        wlmaker_state_store_section(server_ptr->files_ptr,
-                                    server_ptr->state_fname_ptr, "Clip", d)) {
-        _wlmaker_clip_reload_launchers(clip_ptr);
-        // `wlmdock --clip` shows them.
-        _wlmaker_clip_signal_wlmdock(server_ptr);
-    }
-    if (NULL != d) bspl_dict_unref(d);
-    bspl_array_unref(a);
+    wlmaker_dock_launchers_restore(clip_ptr->server_ptr, "Clip");
 }
 
 /** Moves the Clip to the corner `corner` XOR `flip`. */

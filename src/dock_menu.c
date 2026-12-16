@@ -667,16 +667,11 @@ void _wlmaker_dock_menu_flip(void *ud_ptr)
 }
 
 /* ------------------------------------------------------------------------- */
-/** Callback: Restores the Dock's default launchers. */
+/** Callback: Adds the Dock's default launchers that are missing. */
 void _wlmaker_dock_menu_restore(void *ud_ptr)
 {
     _wlmaker_dock_menu_arg_t *arg_ptr = ud_ptr;
-    bspl_dict_t *d = wlmaker_state_load_defaults(
-        arg_ptr->server_ptr->files_ptr, NULL);
-    bspl_array_t *a = bspl_dict_get_array(
-        bspl_dict_get_dict(d, "Dock"), "Launchers");
-    if (NULL != a) wlmaker_dock_launchers_store(arg_ptr->server_ptr, "Dock", a);
-    if (NULL != d) bspl_dict_unref(d);
+    wlmaker_dock_launchers_restore(arg_ptr->server_ptr, "Dock");
 }
 
 /* ------------------------------------------------------------------------- */
