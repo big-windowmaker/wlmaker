@@ -156,19 +156,13 @@ void wlmaker_dock_menu_open_launcher(
 
     // Beyond Window Maker's: Moving the Dock, restoring its launchers.
     if (rv && dock && 0 > index) {
-        wlmaker_dock_column_t dock_column, clip;
-        if (wlmaker_clip_column(server_ptr, true, &dock_column)) {
-            uint32_t corner = wlmaker_dock_place_corner(dock_column.place);
-            uint32_t clip_corner = 0;
-            if (wlmaker_clip_column(server_ptr, false, &clip)) {
-                clip_corner = wlmaker_dock_place_corner(clip.place);
-            }
+        wlmaker_dock_place_t place;
+        if (wlmaker_clip_get_place(server_ptr, true, &place)) {
+            uint32_t corner = wlmaker_dock_place_corner(place);
             static const struct { uint32_t flip; } flips[] = {
                 { WLR_EDGE_LEFT | WLR_EDGE_RIGHT },
                 { WLR_EDGE_TOP | WLR_EDGE_BOTTOM } };
             for (size_t i = 0; rv && i < 2; ++i) {
-                uint32_t to = corner ^ flips[i].flip;
-                if (to == clip_corner) continue;
                 const char *t_ptr;
                 if (0 == i) {
                     t_ptr = (corner & WLR_EDGE_LEFT) ?
@@ -658,12 +652,11 @@ void _wlmaker_dock_menu_remove(void *ud_ptr)
 void _wlmaker_dock_menu_flip(void *ud_ptr)
 {
     _wlmaker_dock_menu_arg_t *arg_ptr = ud_ptr;
-    wlmaker_dock_column_t column;
-    if (!wlmaker_clip_column(arg_ptr->server_ptr, true, &column)) return;
-    wlmaker_dock_place_t place = wlmaker_dock_place_from_corner(
-        wlmaker_dock_place_corner(column.place) ^ arg_ptr->value,
-        wlmaker_dock_place_vertical(column.place));
-    wlmaker_clip_move_dock(arg_ptr->server_ptr, "Dock", place);
+    wlmaker_dock_place_t place;
+    if (!wlmaker_clip_get_place(arg_ptr->server_ptr, true, &place)) return;
+    wlmaker_clip_move_dock(
+        arg_ptr->server_ptr, true,
+        wlmaker_dock_place_flip(place, arg_ptr->value));
 }
 
 /* ------------------------------------------------------------------------- */

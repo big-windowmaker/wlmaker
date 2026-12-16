@@ -80,6 +80,17 @@ void wlmaker_layer_panel_set_output(
     wlmaker_layer_panel_t *layer_panel_ptr,
     struct wlr_output *wlr_output_ptr);
 
+/**
+ * Positions the Dock or the Clip's launchers (`wlmdock`) where the compositor
+ * has the Dock, or the Clip. `wlmdock` only knows their corner.
+ */
+void wlmaker_layer_panel_update_position(
+    wlmaker_layer_panel_t *layer_panel_ptr);
+
+/** @return The toolkit panel that is the superclass. */
+wlmtk_panel_t *wlmaker_layer_panel_wlmtk_panel(
+    wlmaker_layer_panel_t *layer_panel_ptr);
+
 /** @return The panel's surface. */
 struct wlr_surface *wlmaker_layer_panel_wlr_surface(
     wlmaker_layer_panel_t *layer_panel_ptr);

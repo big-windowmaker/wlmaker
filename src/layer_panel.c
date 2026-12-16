@@ -99,7 +99,7 @@ struct _wlmaker_layer_panel_t {
     bool                      implicit_grab;
     /** Whether the left button is held on the Dock: May become a drag. */
     bool                      drag_pending;
-    /** Whether the Dock is being dragged to another corner. */
+    /** Whether the Dock is being dragged, with all its icons. */
     bool                      dragging;
     /** Pointer position where the button was pressed, in layout coords. */
     double                    drag_start_x;
@@ -199,6 +199,9 @@ static bool _wlmaker_layer_panel_apply_layer(
     wlmaker_layer_panel_t *layer_panel_ptr,
     enum zwlr_layer_shell_v1_layer zwlr_layer);
 
+static wlmtk_panel_positioning_t _wlmaker_layer_panel_positioning(
+    wlmaker_layer_panel_t *layer_panel_ptr,
+    const struct wlr_layer_surface_v1_state *state_ptr);
 static uint32_t _wlmaker_layer_panel_request_size(
     wlmtk_panel_t *panel_ptr,
     int width,
@@ -298,10 +301,12 @@ void wlmaker_layer_panel_set_output(
         layer_panel_ptr->wlr_layer_surface_v1_ptr;
     if (NULL == wlr_layer_surface_v1_ptr || NULL == wlr_output_ptr ||
         wlr_layer_surface_v1_ptr->output == wlr_output_ptr) return;
-
-    wlr_layer_surface_v1_ptr->output = wlr_output_ptr;
     wlmtk_layer_t *layer_ptr = wlmtk_panel_get_layer(
         &layer_panel_ptr->super_panel);
+    if (NULL != layer_ptr &&
+        !wlmtk_layer_has_output(layer_ptr, wlr_output_ptr)) return;
+
+    wlr_layer_surface_v1_ptr->output = wlr_output_ptr;
     if (NULL == layer_ptr) return;
     wlmtk_layer_remove_panel(layer_ptr, &layer_panel_ptr->super_panel);
     wlmtk_layer_add_panel(
@@ -311,10 +316,33 @@ void wlmaker_layer_panel_set_output(
 /* ------------------------------------------------------------------------- */
 void wlmaker_layer_panel_update_layer(wlmaker_layer_panel_t *layer_panel_ptr)
 {
-    if (NULL == layer_panel_ptr->wlr_layer_surface_v1_ptr) return;
-    _wlmaker_layer_panel_apply_layer(
-        layer_panel_ptr,
-        layer_panel_ptr->wlr_layer_surface_v1_ptr->current.layer);
+    struct wlr_layer_surface_v1 *ls_ptr =
+        layer_panel_ptr->wlr_layer_surface_v1_ptr;
+    // The first commit adds it to the layer: wlroots asserts if the surface is
+    // configured before that.
+    if (NULL == ls_ptr || !ls_ptr->initialized) return;
+    _wlmaker_layer_panel_apply_layer(layer_panel_ptr, ls_ptr->current.layer);
+}
+
+/* ------------------------------------------------------------------------- */
+void wlmaker_layer_panel_update_position(
+    wlmaker_layer_panel_t *layer_panel_ptr)
+{
+    struct wlr_layer_surface_v1 *ls_ptr =
+        layer_panel_ptr->wlr_layer_surface_v1_ptr;
+    // Before the first commit, there is nothing to position.
+    if (NULL == ls_ptr || !ls_ptr->initialized) return;
+    wlmtk_panel_positioning_t pos = _wlmaker_layer_panel_positioning(
+        layer_panel_ptr, &ls_ptr->current);
+    wlmtk_panel_commit(
+        &layer_panel_ptr->super_panel, ls_ptr->current.configure_serial, &pos);
+}
+
+/* ------------------------------------------------------------------------- */
+wlmtk_panel_t *wlmaker_layer_panel_wlmtk_panel(
+    wlmaker_layer_panel_t *layer_panel_ptr)
+{
+    return &layer_panel_ptr->super_panel;
 }
 
 /* == Local (static) methods =============================================== */
@@ -392,6 +420,9 @@ wlmaker_layer_panel_t *_wlmaker_layer_panel_create_from_surface(
     if (layer_panel_ptr->is_clip_launchers) {
         server_ptr->clip_layer_panel_ptr = layer_panel_ptr;
     }
+    wlmtk_panel_set_docked(
+        &layer_panel_ptr->super_panel,
+        layer_panel_ptr->is_dock || layer_panel_ptr->is_clip_launchers);
     layer_panel_ptr->press_index = -1;
     layer_panel_ptr->balloon_index = -1;
     layer_panel_ptr->hover_drawer = -1;
@@ -648,7 +679,7 @@ bool _wlmaker_layer_panel_apply_layer(
  * Clip's launchers (`wlmdock`), like on Window Maker:
  *
  * * Moving the pointer with the left button held on the Dock's main tile
- *   drags the Dock to another corner. On a launcher, it drags the launcher
+ *   drags the Dock with all its icons. On a launcher, it drags the launcher
  *   on or off the docks.
  * * The right button opens the menu of the tile.
  * * A click (without moving) goes to the Dock, eg. to launch.
@@ -698,21 +729,7 @@ bool _wlmaker_layer_panel_element_pointer_button(
         _wlmaker_layer_panel_end_drag(layer_panel_ptr);
 
         struct wlr_cursor *c = wlmim_wlr_cursor(server_ptr->input_manager_ptr);
-        struct wlr_output *wlr_output_ptr = wlr_output_layout_output_at(
-            server_ptr->wlr_output_layout_ptr, c->x, c->y);
-        if (NULL == wlr_output_ptr) return true;
-        struct wlr_box box;
-        wlr_output_layout_get_box(
-            server_ptr->wlr_output_layout_ptr, wlr_output_ptr, &box);
-        const struct wlr_layer_surface_v1_state *state_ptr =
-            &layer_panel_ptr->wlr_layer_surface_v1_ptr->current;
-        uint32_t edge = state_ptr->exclusive_edge;
-        if (0 == edge) edge = state_ptr->anchor;
-        bool vertical = 0 != (edge & (WLR_EDGE_LEFT | WLR_EDGE_RIGHT)) &&
-            0 == (edge & (WLR_EDGE_TOP | WLR_EDGE_BOTTOM));
-        wlmaker_clip_move_dock(
-            server_ptr, "Dock",
-            wlmaker_dock_place_at(&box, c->x, c->y, vertical));
+        wlmaker_clip_drag_drop(server_ptr, c->x, c->y);
         return true;
     }
 
@@ -905,6 +922,9 @@ bool _wlmaker_layer_panel_element_pointer_accepts_motion(
                 }
             } else if (layer_panel_ptr->is_dock) {
                 layer_panel_ptr->dragging = true;
+                wlmaker_clip_drag_start(
+                    server_ptr, true, layer_panel_ptr->drag_start_x,
+                    layer_panel_ptr->drag_start_y);
             } else {
                 _wlmaker_layer_panel_end_drag(layer_panel_ptr);
             }
@@ -914,8 +934,12 @@ bool _wlmaker_layer_panel_element_pointer_accepts_motion(
             }
         }
     }
-    if (layer_panel_ptr->dragging ||
-        NULL != layer_panel_ptr->tile_drag_ptr) return true;
+    if (layer_panel_ptr->dragging) {
+        struct wlr_cursor *c = wlmim_wlr_cursor(server_ptr->input_manager_ptr);
+        wlmaker_clip_drag_motion(server_ptr, c->x, c->y);
+        return true;
+    }
+    if (NULL != layer_panel_ptr->tile_drag_ptr) return true;
 
     // The room `wlmdock` leaves for a dock-app among the launchers: The
     // pointer goes to the dock-app there.
@@ -971,7 +995,10 @@ void _wlmaker_layer_panel_element_pointer_grab_cancel(
         element_ptr, wlmaker_layer_panel_t,
         super_panel.super_container.super_element);
     layer_panel_ptr->drag_pending = false;
-    layer_panel_ptr->dragging = false;
+    if (layer_panel_ptr->dragging) {
+        layer_panel_ptr->dragging = false;
+        wlmaker_clip_drag_cancel(layer_panel_ptr->server_ptr);
+    }
     layer_panel_ptr->implicit_grab = false;
     if (NULL != layer_panel_ptr->tile_drag_ptr &&
         layer_panel_ptr->tile_drag_ptr ==
@@ -1485,6 +1512,54 @@ void _wlmaker_layer_panel_end_drag(wlmaker_layer_panel_t *layer_panel_ptr)
 }
 
 /* ------------------------------------------------------------------------- */
+/**
+ * Translates the surface's state to the panel's positioning. For the Dock and
+ * the Clip's launchers: From where the compositor has the Dock, or the Clip.
+ */
+wlmtk_panel_positioning_t _wlmaker_layer_panel_positioning(
+    wlmaker_layer_panel_t *layer_panel_ptr,
+    const struct wlr_layer_surface_v1_state *state_ptr)
+{
+    wlmtk_panel_positioning_t pos = {
+        .anchor = state_ptr->anchor,
+        .desired_width = state_ptr->desired_width,
+        .desired_height = state_ptr->desired_height,
+
+        .margin_left = state_ptr->margin.left,
+        .margin_top = state_ptr->margin.top,
+        .margin_right = state_ptr->margin.right,
+        .margin_bottom = state_ptr->margin.bottom,
+
+        .exclusive_zone = state_ptr->exclusive_zone,
+        .exclusive_edge = state_ptr->exclusive_edge,
+    };
+    wlmaker_dock_place_t place;
+    if ((!layer_panel_ptr->is_dock && !layer_panel_ptr->is_clip_launchers) ||
+        !wlmaker_clip_get_place(
+            layer_panel_ptr->server_ptr, layer_panel_ptr->is_dock, &place)) {
+        return pos;
+    }
+
+    // The client's own distances (eg. that of the Clip's launchers from the
+    // Clip), at its anchor and its edge.
+    const int h = state_ptr->anchor & WLR_EDGE_LEFT ?
+        state_ptr->margin.left : state_ptr->margin.right;
+    const int v = state_ptr->anchor & WLR_EDGE_TOP ?
+        state_ptr->margin.top : state_ptr->margin.bottom;
+    bool vertical = wlmaker_dock_place_vertical(place);
+    const int x = h + (vertical ? place.inset : place.offset);
+    const int y = v + (vertical ? place.offset : place.inset);
+    pos.anchor = wlmaker_dock_place_corner(place);
+    pos.margin_left = pos.anchor & WLR_EDGE_LEFT ? x : 0;
+    pos.margin_right = pos.anchor & WLR_EDGE_RIGHT ? x : 0;
+    pos.margin_top = pos.anchor & WLR_EDGE_TOP ? y : 0;
+    pos.margin_bottom = pos.anchor & WLR_EDGE_BOTTOM ? y : 0;
+    if (0 != pos.exclusive_edge) pos.exclusive_edge = place.edge;
+    if (0 < place.inset) pos.exclusive_zone = -1;
+    return pos;
+}
+
+/* ------------------------------------------------------------------------- */
 /** Implements wlmtk_panel_vmt_t::request_size. */
 uint32_t _wlmaker_layer_panel_request_size(
     wlmtk_panel_t *panel_ptr,
@@ -1536,20 +1611,6 @@ void _wlmaker_layer_panel_handle_surface_commit(
     struct wlr_layer_surface_v1_state *state_ptr =
         &layer_panel_ptr->wlr_layer_surface_v1_ptr->pending;
 
-    wlmtk_panel_positioning_t pos = {
-        .anchor = state_ptr->anchor,
-        .desired_width = state_ptr->desired_width,
-        .desired_height = state_ptr->desired_height,
-
-        .margin_left = state_ptr->margin.left,
-        .margin_top = state_ptr->margin.top,
-        .margin_right = state_ptr->margin.right,
-        .margin_bottom = state_ptr->margin.bottom,
-
-        .exclusive_zone = state_ptr->exclusive_zone,
-        .exclusive_edge = state_ptr->exclusive_edge,
-    };
-
     // Sanity check 'exclusive edge' setting. If it's set.
     if (state_ptr->committed & WLR_LAYER_SURFACE_V1_STATE_EXCLUSIVE_EDGE &&
         state_ptr->exclusive_edge != (state_ptr->exclusive_edge &
@@ -1558,23 +1619,28 @@ void _wlmaker_layer_panel_handle_surface_commit(
             layer_panel_ptr->wlr_layer_surface_v1_ptr->resource,
             ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_EXCLUSIVE_EDGE,
             "Invalid exclusive edge 0x%"PRIx32" for anchor 0x%"PRIx32,
-            state_ptr->exclusive_edge, pos.anchor);
+            state_ptr->exclusive_edge, state_ptr->anchor);
         return;
     }
 
     // Sanity check position and anchor values.
     if (!_wlmaker_layer_panel_size_valid(
-            pos.desired_width, pos.desired_height, pos.anchor)) {
+            state_ptr->desired_width, state_ptr->desired_height,
+            state_ptr->anchor)) {
         bs_log(BS_WARNING, "Layer panel %p: Invalid size %d x %d for anchor "
-               "0x%"PRIx32, layer_panel_ptr, pos.desired_width,
-               pos.desired_height, pos.anchor);
+               "0x%"PRIx32, layer_panel_ptr, state_ptr->desired_width,
+               state_ptr->desired_height, state_ptr->anchor);
         wl_resource_post_error(
             layer_panel_ptr->wlr_layer_surface_v1_ptr->resource,
             ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_SIZE,
             "Invalid size %d x %d for anchor 0x%"PRIx32,
-            pos.desired_width, pos.desired_height, pos.anchor);
+            state_ptr->desired_width, state_ptr->desired_height,
+            state_ptr->anchor);
         return;
     }
+
+    wlmtk_panel_positioning_t pos = _wlmaker_layer_panel_positioning(
+        layer_panel_ptr, state_ptr);
 
     wlmtk_panel_commit(
         &layer_panel_ptr->super_panel,

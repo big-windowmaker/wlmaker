@@ -113,8 +113,8 @@ void wlmaker_drawer_hovered(wlmaker_drawer_t *drawer_ptr);
  */
 void wlmaker_drawer_left(wlmaker_drawer_t *drawer_ptr);
 
-/** Moves the drawer's row to the layer of the Dock's level. */
-void wlmaker_drawer_update_layer(wlmaker_drawer_t *drawer_ptr);
+/** Puts the drawer's row where the Dock is: Its output, its level's layer. */
+void wlmaker_drawer_put(wlmaker_drawer_t *drawer_ptr);
 
 /**
  * Fills the geometry of the drawer as a column of tiles: The drawer's tile

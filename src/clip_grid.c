@@ -586,7 +586,7 @@ void test_geometry(bs_test_t *test_ptr)
     int lanes, slots, x, y;
 
     // Top left: Lanes go right, slots down.
-    wlmaker_dock_place_t tl = { WLR_EDGE_LEFT, WLR_EDGE_TOP };
+    wlmaker_dock_place_t tl = { .edge = WLR_EDGE_LEFT, .anchor = WLR_EDGE_TOP };
     wlmaker_clip_grid_bounds(tl, 100, 0, 64, 65, &o, &lanes, &slots);
     BS_TEST_VERIFY_EQ(test_ptr, 19, lanes);  // (1280 - 64) / 65 + 1.
     BS_TEST_VERIFY_EQ(test_ptr, 13, slots);  // (900 - 64) / 65 + 1.
@@ -608,7 +608,7 @@ void test_geometry(bs_test_t *test_ptr)
     BS_TEST_VERIFY_EQ(test_ptr, -1, c.lane);
 
     // Bottom right: Lanes go left, slots up.
-    wlmaker_dock_place_t br = { WLR_EDGE_RIGHT, WLR_EDGE_BOTTOM };
+    wlmaker_dock_place_t br = { .edge = WLR_EDGE_RIGHT, .anchor = WLR_EDGE_BOTTOM };
     int cx = 100 + 1280 - 64, cy = 900 - 64;
     wlmaker_clip_grid_bounds(br, cx, cy, 64, 65, &o, &lanes, &slots);
     BS_TEST_VERIFY_EQ(test_ptr, 19, lanes);
@@ -622,7 +622,7 @@ void test_geometry(bs_test_t *test_ptr)
     BS_TEST_VERIFY_EQ(test_ptr, 2, c.slot);
 
     // At the top edge, anchored right: Lanes go down, slots left.
-    wlmaker_dock_place_t tr = { WLR_EDGE_TOP, WLR_EDGE_RIGHT };
+    wlmaker_dock_place_t tr = { .edge = WLR_EDGE_TOP, .anchor = WLR_EDGE_RIGHT };
     c = (wlmaker_clip_cell_t){ .lane = 1, .slot = 2 };
     wlmaker_clip_cell_position(tr, cx, 0, 65, &c, &x, &y);
     BS_TEST_VERIFY_EQ(test_ptr, cx - 130, x);

@@ -131,7 +131,7 @@ void handle_new_surface(
     struct wlr_layer_surface_v1 *wlr_layer_surface_v1_ptr = data_ptr;
 
     // The Clip's launchers (wlmdock --clip) go where the Clip is, the Dock
-    // (wlmdock) on the primary output: The compositor places them, and
+    // (wlmdock) where that was put: The compositor places them, and
     // their dock-apps, there. On the output at the cursor, a restarted
     // wlmdock showed the launchers on another monitor, and left the room by
     // the Clip black.
@@ -139,10 +139,10 @@ void handle_new_surface(
     if (NULL == wlr_layer_surface_v1_ptr->output && NULL != ns_ptr) {
         if (0 == strcmp(ns_ptr, "wlmdock-clip")) {
             wlr_layer_surface_v1_ptr->output = wlmaker_clip_output(
-                layer_shell_ptr->server_ptr);
+                layer_shell_ptr->server_ptr, false);
         } else if (0 == strcmp(ns_ptr, "wlmdock")) {
-            wlr_layer_surface_v1_ptr->output = wlmbe_primary_output(
-                layer_shell_ptr->server_ptr->wlr_output_layout_ptr);
+            wlr_layer_surface_v1_ptr->output = wlmaker_clip_output(
+                layer_shell_ptr->server_ptr, true);
         }
     }
     if (NULL == wlr_layer_surface_v1_ptr->output) {

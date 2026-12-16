@@ -1319,19 +1319,19 @@ void test_balloon_text(bs_test_t *test_ptr)
 /** Tests finding the tile at a position, counted from the anchor. */
 void test_index_at(bs_test_t *test_ptr)
 {
-    wlmaker_dock_place_t p = { WLR_EDGE_RIGHT, WLR_EDGE_TOP };
+    wlmaker_dock_place_t p = { .edge = WLR_EDGE_RIGHT, .anchor = WLR_EDGE_TOP };
     BS_TEST_VERIFY_EQ(test_ptr, 0, wlmaker_dock_tile_index_at(
                           p, 64, 194, 10, 10, 65));
     BS_TEST_VERIFY_EQ(test_ptr, 2, wlmaker_dock_tile_index_at(
                           p, 64, 194, 10, 140, 65));
     BS_TEST_VERIFY_EQ(test_ptr, -1, wlmaker_dock_tile_index_at(
                           p, 64, 194, 10, 200, 65));
-    p = (wlmaker_dock_place_t){ WLR_EDGE_LEFT, WLR_EDGE_BOTTOM };
+    p = (wlmaker_dock_place_t){ .edge = WLR_EDGE_LEFT, .anchor = WLR_EDGE_BOTTOM };
     BS_TEST_VERIFY_EQ(test_ptr, 0, wlmaker_dock_tile_index_at(
                           p, 64, 194, 10, 190, 65));
     BS_TEST_VERIFY_EQ(test_ptr, 2, wlmaker_dock_tile_index_at(
                           p, 64, 194, 10, 10, 65));
-    p = (wlmaker_dock_place_t){ WLR_EDGE_BOTTOM, WLR_EDGE_RIGHT };
+    p = (wlmaker_dock_place_t){ .edge = WLR_EDGE_BOTTOM, .anchor = WLR_EDGE_RIGHT };
     BS_TEST_VERIFY_EQ(test_ptr, 1, wlmaker_dock_tile_index_at(
                           p, 129, 64, 10, 10, 65));
 }

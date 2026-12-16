@@ -186,14 +186,13 @@ wlmaker_drawer_t *wlmaker_drawer_create(
         return NULL;
     }
 
-    wlmaker_dock_column_t dock;
-    bool vertical = !wlmaker_clip_column(server_ptr, true, &dock) ||
-        wlmaker_dock_place_vertical(dock.place);
+    // Sticks out of the Dock: Away from the Dock's edge.
+    wlmaker_dock_place_t place = { .edge = WLR_EDGE_RIGHT };
+    wlmaker_clip_get_place(server_ptr, true, &place);
     wlmtk_dock_positioning_t pos = {
-        .edge = vertical ? WLR_EDGE_TOP : WLR_EDGE_LEFT,
-        .anchor = vertical ? (WLR_EDGE_LEFT == dock.place.edge ?
-                              WLR_EDGE_LEFT : WLR_EDGE_RIGHT) :
-        (WLR_EDGE_TOP == dock.place.edge ? WLR_EDGE_TOP : WLR_EDGE_BOTTOM),
+        .edge = wlmaker_dock_place_vertical(place) ?
+        WLR_EDGE_TOP : WLR_EDGE_LEFT,
+        .anchor = place.edge,
         .overlay = true };
     drawer_ptr->row_ptr = wlmtk_dock_create(&pos, &server_ptr->style_ptr->dock);
     if (NULL == drawer_ptr->row_ptr) {
@@ -214,14 +213,7 @@ wlmaker_drawer_t *wlmaker_drawer_create(
         return NULL;
     }
 
-    struct wlr_output *wlr_output_ptr = wlmbe_primary_output(
-        server_ptr->wlr_output_layout_ptr);
-    wlmtk_layer_t *layer_ptr = wlmtk_desktop_get_layer(
-        server_ptr->desktop_ptr, wlmaker_clip_layer(server_ptr, true));
-    if (NULL != wlr_output_ptr && NULL != layer_ptr) {
-        wlmtk_layer_add_panel(layer_ptr, wlmtk_dock_panel(drawer_ptr->row_ptr),
-                              wlr_output_ptr);
-    }
+    wlmaker_drawer_put(drawer_ptr);
     bs_log(BS_INFO, "Created drawer %p, Id \"%s\".", drawer_ptr, id_ptr);
     return drawer_ptr;
 }
@@ -337,6 +329,25 @@ void wlmaker_drawer_update_position(wlmaker_drawer_t *drawer_ptr)
     int margin_width = drawer_ptr->server_ptr->style_ptr->dock.margin.width;
     wlmtk_dock_positioning_t pos = *wlmtk_dock_get_positioning(
         drawer_ptr->row_ptr);
+    wlmaker_dock_place_t place;
+    if (wlmaker_clip_get_place(drawer_ptr->server_ptr, true, &place)) {
+        pos.anchor = place.edge;
+        // While dragged, the Dock may be at the other side, or output.
+        struct wlr_output_layout *layout_ptr =
+            drawer_ptr->server_ptr->wlr_output_layout_ptr;
+        int x = column.x + column.size / 2, y = column.y + column.size / 2;
+        struct wlr_output *wlr_output_ptr = wlr_output_layout_output_at(
+            layout_ptr, x, y);
+        struct wlr_box box;
+        wlr_output_layout_get_box(layout_ptr, wlr_output_ptr, &box);
+        if (NULL != wlr_output_ptr && wlmaker_dock_place_vertical(place)) {
+            pos.anchor = x < box.x + box.width / 2 ?
+                WLR_EDGE_LEFT : WLR_EDGE_RIGHT;
+        } else if (NULL != wlr_output_ptr) {
+            pos.anchor = y < box.y + box.height / 2 ?
+                WLR_EDGE_TOP : WLR_EDGE_BOTTOM;
+        }
+    }
     // Next to the drawer's tile, away from the Dock's edge.
     switch (pos.anchor) {
     case WLR_EDGE_RIGHT:
@@ -360,7 +371,7 @@ void wlmaker_drawer_update_position(wlmaker_drawer_t *drawer_ptr)
     }
     const wlmtk_dock_positioning_t *cur_ptr = wlmtk_dock_get_positioning(
         drawer_ptr->row_ptr);
-    if (cur_ptr->margin == pos.margin &&
+    if (cur_ptr->anchor == pos.anchor && cur_ptr->margin == pos.margin &&
         cur_ptr->edge_offset == pos.edge_offset) return;
     wlmtk_dock_set_positioning(drawer_ptr->row_ptr, &pos);
 }
@@ -486,20 +497,10 @@ void wlmaker_drawer_left(wlmaker_drawer_t *drawer_ptr)
 }
 
 /* ------------------------------------------------------------------------- */
-void wlmaker_drawer_update_layer(wlmaker_drawer_t *drawer_ptr)
+void wlmaker_drawer_put(wlmaker_drawer_t *drawer_ptr)
 {
-    wlmaker_server_t *server_ptr = drawer_ptr->server_ptr;
-    wlmtk_panel_t *panel_ptr = wlmtk_dock_panel(drawer_ptr->row_ptr);
-    wlmtk_layer_t *layer_ptr = wlmtk_desktop_get_layer(
-        server_ptr->desktop_ptr, wlmaker_clip_layer(server_ptr, true));
-    wlmtk_layer_t *current_ptr = wlmtk_panel_get_layer(panel_ptr);
-    if (layer_ptr == current_ptr || NULL == layer_ptr) return;
-    struct wlr_output *wlr_output_ptr = wlmbe_primary_output(
-        server_ptr->wlr_output_layout_ptr);
-    if (NULL != current_ptr) wlmtk_layer_remove_panel(current_ptr, panel_ptr);
-    if (NULL != wlr_output_ptr) {
-        wlmtk_layer_add_panel(layer_ptr, panel_ptr, wlr_output_ptr);
-    }
+    wlmaker_clip_put_panel(
+        drawer_ptr->server_ptr, true, wlmtk_dock_panel(drawer_ptr->row_ptr));
 }
 
 /* ------------------------------------------------------------------------- */
@@ -524,7 +525,7 @@ bool wlmaker_drawer_column(
         drawer_ptr->row_ptr);
     *column_ptr = (wlmaker_dock_column_t){
         .id = wlmaker_clip_drawer_column(drawer_ptr->server_ptr, drawer_ptr),
-        .place = { pos_ptr->edge, pos_ptr->anchor },
+        .place = { .edge = pos_ptr->edge, .anchor = pos_ptr->anchor },
         .x = x, .y = y, .size = dock.size, .pitch = dock.pitch,
         .launchers = drawer_ptr->launchers,
         .dockapps = wlmaker_dockapps_size(drawer_ptr->dockapps_ptr),

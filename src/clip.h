@@ -129,19 +129,59 @@ wlmaker_clip_t *wlmaker_clip_create(
 void wlmaker_clip_destroy(wlmaker_clip_t *clip_ptr);
 
 /**
- * Moves the Dock (state section "Dock", shown by `wlmdock`) or the Clip to
- * another corner, keeping both out of the same one (the other one takes the
- * moved one's former corner). Stores the result in the state file, moves the
- * Clip, and tells `wlmdock` processes to re-read their position.
+ * Moves the Dock or the Clip, with all its icons, to another place on its
+ * output. It moves aside if the other one is there; without room for that,
+ * they swap. Stores the result in the state file, and tells `wlmdock`
+ * processes to re-read it.
  *
  * @param server_ptr
- * @param section_ptr         "Dock" or "Clip".
+ * @param dock                Whether to move the Dock. Else, the Clip.
  * @param place
  */
 void wlmaker_clip_move_dock(
     wlmaker_server_t *server_ptr,
-    const char *section_ptr,
+    bool dock,
     wlmaker_dock_place_t place);
+
+/**
+ * Gets where the Dock (or the Clip) is shown on its output.
+ *
+ * @return false if there is no such dock.
+ */
+bool wlmaker_clip_get_place(
+    wlmaker_server_t *server_ptr,
+    bool dock,
+    wlmaker_dock_place_t *place_ptr);
+
+/**
+ * Starts dragging the Dock (or the Clip), held at `x`, `y`: All its icons
+ * follow the pointer, to any output.
+ *
+ * @param server_ptr
+ * @param dock
+ * @param x                   In layout coordinates, as for the calls below.
+ * @param y
+ */
+void wlmaker_clip_drag_start(
+    wlmaker_server_t *server_ptr,
+    bool dock,
+    double x,
+    double y);
+
+/** Moves the dragged dock along with the pointer. No-op without a drag. */
+void wlmaker_clip_drag_motion(
+    wlmaker_server_t *server_ptr,
+    double x,
+    double y);
+
+/** Ends the drag: The dock stays there, as @ref wlmaker_clip_move_dock. */
+void wlmaker_clip_drag_drop(
+    wlmaker_server_t *server_ptr,
+    double x,
+    double y);
+
+/** Ends the drag, if any: The dock returns to where it was. */
+void wlmaker_clip_drag_cancel(wlmaker_server_t *server_ptr);
 
 /**
  * Adds the items moving the Clip to the other side, and to the other end, to
@@ -167,18 +207,34 @@ bool wlmaker_clip_add_move_items(
 void wlmaker_clip_launchers_changed(wlmaker_server_t *server_ptr);
 
 /**
- * The output the Clip is on: The Dock and the Clip's launchers (`wlmdock`)
- * belong there, too.
+ * The output the Dock (or the Clip) is on: The one it was put on, else the
+ * primary. The surfaces of `wlmdock` belong there, too.
  *
  * @param server_ptr
+ * @param dock
  *
  * @return The output, or NULL if there is none.
  */
-struct wlr_output *wlmaker_clip_output(wlmaker_server_t *server_ptr);
+struct wlr_output *wlmaker_clip_output(
+    wlmaker_server_t *server_ptr,
+    bool dock);
 
 /**
- * The Dock's surface (`wlmdock`) moved or changed: Places the dock-apps
- * attached to the Dock after its launchers.
+ * Puts a panel that is part of the Dock (or the Clip) on its output, in the
+ * layer of its level.
+ *
+ * @param server_ptr
+ * @param dock
+ * @param panel_ptr
+ */
+void wlmaker_clip_put_panel(
+    wlmaker_server_t *server_ptr,
+    bool dock,
+    wlmtk_panel_t *panel_ptr);
+
+/**
+ * The Dock's surface (`wlmdock`) moved or changed: Places what is part of
+ * the Dock around it.
  *
  * @param server_ptr
  */
@@ -420,8 +476,8 @@ size_t wlmaker_clip_grid_icon_at_point(
     int *tile_y_ptr);
 
 /**
- * Moves `box_ptr` (eg. a menu, which is below the docks) off the icons of
- * the Clip's grid beside its column, away from the Clip's edge.
+ * Moves `box_ptr` (eg. a menu, which is below the docks) off the Clip and its
+ * icons, to the side away from the Clip's edge, or else to the other one.
  * @return true if moved, staying within `area_ptr` (may be NULL).
  */
 bool wlmaker_clip_grid_avoid(

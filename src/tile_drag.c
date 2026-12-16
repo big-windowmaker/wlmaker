@@ -1073,7 +1073,7 @@ void test_snap(bs_test_t *test_ptr)
 {
     // The Dock at the top right of 1920x1080: Main tile, 2 launchers, 1 app.
     wlmaker_dock_column_t dock = {
-        .place = { WLR_EDGE_RIGHT, WLR_EDGE_TOP },
+        .place = { .edge = WLR_EDGE_RIGHT, .anchor = WLR_EDGE_TOP },
         .x = 1856, .y = 0, .size = 64, .pitch = 65,
         .launchers = 2, .dockapps = 1,
         .output = { .width = 1920, .height = 1080 } };
@@ -1131,7 +1131,7 @@ void test_snap(bs_test_t *test_ptr)
 
     // The Clip at the bottom left: Slots go up from the anchor.
     wlmaker_dock_column_t clip = {
-        .place = { WLR_EDGE_LEFT, WLR_EDGE_BOTTOM },
+        .place = { .edge = WLR_EDGE_LEFT, .anchor = WLR_EDGE_BOTTOM },
         .x = 0, .y = 1016, .size = 64, .pitch = 65,
         .launchers = 0, .dockapps = 2,
         .output = { .width = 1920, .height = 1080 } };
@@ -1159,7 +1159,7 @@ void test_snap_mixed(bs_test_t *test_ptr)
 {
     // The Clip at the top left: Clip, L0, D0 (wlmeyes), L1, D1 (zones).
     wlmaker_dock_column_t clip = {
-        .place = { WLR_EDGE_LEFT, WLR_EDGE_TOP },
+        .place = { .edge = WLR_EDGE_LEFT, .anchor = WLR_EDGE_TOP },
         .x = 0, .y = 0, .size = 64, .pitch = 65,
         .launchers = 2, .dockapps = 2,
         .dockapp_positions = (1 << 1) | (1 << 3),

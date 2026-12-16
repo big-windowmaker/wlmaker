@@ -982,9 +982,11 @@ void _wlmdock_set_positioning(
     const wlmtk_dock_positioning_t *positioning_ptr)
 {
     wlmaker_dock_place_t from = {
-        dock_ptr->positioning.edge, dock_ptr->positioning.anchor };
+        .edge = dock_ptr->positioning.edge,
+        .anchor = dock_ptr->positioning.anchor };
     wlmaker_dock_place_t to = {
-        positioning_ptr->edge, positioning_ptr->anchor };
+        .edge = positioning_ptr->edge,
+        .anchor = positioning_ptr->anchor };
     if (wlmaker_dock_place_vertical(from) != wlmaker_dock_place_vertical(to)) {
         bs_log(BS_WARNING, "wlmdock: Cannot change orientation, ignoring "
                "edge 0x%"PRIx32, to.edge);
@@ -1055,7 +1057,8 @@ static void _wlmdock_store_launchers(wlmdock_t *dock_ptr)
 static uint32_t _wlmdock_flipped_corner(wlmdock_t *dock_ptr, uint32_t flip)
 {
     wlmaker_dock_place_t place = {
-        dock_ptr->positioning.edge, dock_ptr->positioning.anchor };
+        .edge = dock_ptr->positioning.edge,
+        .anchor = dock_ptr->positioning.anchor };
     uint32_t corner = wlmaker_dock_place_corner(place) ^ flip;
 
     bspl_dict_t *state_dict_ptr = wlmaker_state_load(
@@ -1077,7 +1080,8 @@ static void _wlmdock_flip(wlmdock_t *dock_ptr, uint32_t flip)
     wlmaker_dock_place_t place = wlmaker_dock_place_from_corner(
         corner, wlmaker_dock_place_vertical(
             (wlmaker_dock_place_t){
-                dock_ptr->positioning.edge, dock_ptr->positioning.anchor }));
+                .edge = dock_ptr->positioning.edge,
+                .anchor = dock_ptr->positioning.anchor }));
     bspl_dict_t *d = wlmaker_dock_place_encode(place);
     if (NULL != d) {
         wlmaker_state_store_section(dock_ptr->files_ptr,
